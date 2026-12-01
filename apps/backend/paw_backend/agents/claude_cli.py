@@ -38,7 +38,13 @@ launcher, never in an argument or a log), the task on stdin, and reads its
   ``result`` or the end of the output while a call is still open (started,
   not stopped, so never reported) is ``invalid_response``;
 * when the bridge ends (a ``submit``, or a failure of the attempt) the CLI is
-  stopped;
+  stopped, once the model call that made the bridge's last tool call is
+  reported (#304: the CLI calls the tool before it writes that call's
+  ``message_stop``): the stream is read on until then, at most
+  ``drain_seconds`` (5), as Codex's adapter does (``DRAIN_SECONDS``). What
+  comes meanwhile is read as before (a refusal is still the session's
+  failure); a session whose ``system/init`` was not read when the bridge
+  ended is not read on (it is refused);
 * an ``api_retry`` for an authentication failure stops it as ``expired``;
 * the ``result``'s ``modelUsage`` gives the totals (unknown when missing or
   zero: the service then counts its estimate);
@@ -110,6 +116,10 @@ AGENT = "claude"
 TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 #: The CLI ends this long before the node's timeout (Decision 0083, 8).
 NODE_MARGIN_SECONDS = 60.0
+#: After the bridge ended (a ``submit``), the stream is read this much longer
+#: for the report of the model call that made it (#304; Codex's
+#: ``DRAIN_SECONDS``).
+DRAIN_SECONDS = 5.0
 
 _PURPOSES = {
     NodeRole.WORKER: UsagePurpose.CODING,
@@ -170,13 +180,19 @@ class ClaudeSessionAdapter:
         proxy_url: str | None = None,
         restricted: bool = True,
         verified_models: frozenset[tuple[str, str]] | None = None,
+        drain_seconds: float = DRAIN_SECONDS,
     ) -> None:
         """``verified_models``: the verified ``(Claude Code version, model)``
         pairs (Decision 0103, 3 A: production's wiring passes the
-        repository's; ``None``: no such check, as before it)."""
+        repository's; ``None``: no such check, as before it).
+        ``drain_seconds``: how long the stream is read after the bridge ended
+        (#304)."""
         require_async_method(launcher, "start", 1)
         if not executable or not all(isinstance(p, str) and p for p in executable):
             raise ValueError("executable")
+        if not 0 <= drain_seconds <= 60:
+            raise ValueError("drain_seconds")
+        self._drain = float(drain_seconds)
         self._launcher = launcher
         self._executable = executable
         self._proxy_url = proxy_url
@@ -267,18 +283,38 @@ class ClaudeSessionAdapter:
         stopped = False
         turns = 0
         ended = asyncio.create_task(attachment.bridge.ended.wait())
+        reading: asyncio.Task[bytes] | None = None
+        # Set when the bridge ended: until then the adapter reads on for the
+        # report of the model call that made its last tool call (#304).
+        drain_until: float | None = None
+        loop = asyncio.get_running_loop()
         try:
             while True:
-                reading = asyncio.create_task(process.stdout.readline())
-                done, _ = await asyncio.wait(
-                    {reading, ended}, return_when=asyncio.FIRST_COMPLETED
-                )
-                if reading not in done:
-                    reading.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await reading
-                    break  # the bridge ended: a submit, or the attempt failed
+                if reading is None:
+                    reading = asyncio.ensure_future(process.stdout.readline())
+                if drain_until is None:
+                    done, _ = await asyncio.wait(
+                        {reading, ended}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if reading not in done:
+                        # The bridge ended: a submit, or the attempt failed.
+                        # A session whose ``system/init`` was not read yet is
+                        # refused below, without reading on; else the line
+                        # being read is not lost, the drain reads on.
+                        if not stream.initialized or _submit_counted(
+                            stream, attachment.bridge
+                        ):
+                            break
+                        drain_until = loop.time() + self._drain
+                        continue
+                else:
+                    done, _ = await asyncio.wait(
+                        {reading}, timeout=max(0.0, drain_until - loop.time())
+                    )
+                    if reading not in done:
+                        break  # the drain's time is up
                 line = reading.result()
+                reading = None
                 if not line:
                     if stream.turn_open:
                         # A call started and was never reported.
@@ -303,6 +339,10 @@ class ClaudeSessionAdapter:
                     ):
                         stopped = True
                         break
+                    if drain_until is not None and _submit_counted(
+                        stream, attachment.bridge
+                    ):
+                        break  # the call that made the submit is counted
                 elif isinstance(item, Retry):
                     retry = item.error
                     if item.error in CREDENTIAL_ERRORS:
@@ -312,6 +352,10 @@ class ClaudeSessionAdapter:
                     totals = item
         finally:
             ended.cancel()
+            if reading is not None and not reading.done():
+                reading.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reading
             # A cancellation (the session's deadline) that comes during the
             # stop waits for it: a stop that did not end may leave the CLI
             # running, and then its files must stay.
@@ -508,6 +552,12 @@ class ClaudeCliRuntime:
         if failure is not None:
             return ErrorClassifier.outcome(_FAILURES.get(failure, Failure.OTHER))
         return ErrorClassifier.outcome(Failure.NO_SUBMISSION)
+
+
+def _submit_counted(stream: ClaudeStream, bridge: McpBridge) -> bool:
+    """The stream showed every call the bridge ran, and the model call that
+    made the last of them was reported (#304)."""
+    return stream.calls_seen >= bridge.calls and stream.call_counted
 
 
 def _ended(error: BaseException) -> NodeOutcome:
