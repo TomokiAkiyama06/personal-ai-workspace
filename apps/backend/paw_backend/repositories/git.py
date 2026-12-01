@@ -86,12 +86,18 @@ class GitResult:
 
     ``not_run``: the runner's ``never_ran`` check (``run_subprocess``) found,
     from the stderr it then dropped, that the command surely never started
-    (``ssh`` never connected, issue #346). Only a yes/no ever leaves the
-    runner, never the text."""
+    (``ssh`` never connected, issue #346). Only a yes/no and ``not_run_kind``
+    ever leave the runner, never the text.
+
+    ``not_run_kind``: when ``not_run``, the closed word the check gave for why
+    (for ``ssh``, :func:`paw_backend.repositories.ssh.ssh_pre_connection_kind`),
+    so a log can tell a TCP connection that never came up from a banner that
+    never came (issue #346); ``None`` otherwise."""
 
     returncode: int
     stdout: str
     not_run: bool = False
+    not_run_kind: str | None = None
 
 
 class GitRunner(Protocol):
@@ -152,7 +158,7 @@ async def run_subprocess(
     timeout_s: float,
     max_output_bytes: int,
     log_name: str,
-    never_ran: Callable[[int, bytes, bytes], bool] | None = None,
+    never_ran: Callable[[int, bytes, bytes], str | None] | None = None,
 ) -> GitResult:
     """Run ``argv`` to completion and return its result, or raise a closed
     :class:`GitFailure`.
@@ -168,8 +174,9 @@ async def run_subprocess(
     runs as; this function knows none of that.
 
     ``never_ran`` (exit code, stdout, stderr), when given, says whether the
-    finished process surely never started the command it carried
-    (:attr:`GitResult.not_run`); stderr is read by it and by nothing else.
+    finished process surely never started the command it carried: a closed
+    word naming why (:attr:`GitResult.not_run` and ``not_run_kind``), or
+    ``None`` when it may have; stderr is read by it and by nothing else.
     """
     try:
         process = await asyncio.create_subprocess_exec(
@@ -216,8 +223,8 @@ async def run_subprocess(
     except UnicodeDecodeError:
         raise GitCommandError(log_name, GitFailure.UNSAFE_OUTPUT) from None
     code = process.returncode or 0
-    not_run = never_ran is not None and never_ran(code, output, errors)
-    return GitResult(code, text, not_run)
+    kind = None if never_ran is None else never_ran(code, output, errors)
+    return GitResult(code, text, kind is not None, kind)
 
 
 def git_environment(

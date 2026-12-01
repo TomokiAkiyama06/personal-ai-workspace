@@ -32,6 +32,7 @@ from paw_backend.repositories.ssh import (
     SshKeyDirectory,
     TemplateSshKeyDirectory,
     build_remote_command,
+    ssh_pre_connection_kind,
     validate_identity_template,
 )
 from paw_backend.tools.deadline import call_deadline
@@ -537,8 +538,10 @@ class NeverConnectedRetryTest(SshTestCase):
         self.assertEqual((result.returncode, result.stdout), (0, "true\n"))
         self.assertEqual(self.calls(), 2)
         self.assertEqual(len(logs.output), 1)
-        self.assertIn(
-            "rev-parse over ssh did not connect; trying once more", logs.output[0]
+        self.assertRegex(
+            logs.output[0],
+            r"rev-parse over ssh did not connect \(connect_timeout after "
+            r"[0-9]+\.[0-9]s\); trying once more",
         )
         # Neither ssh's text nor the address it named reaches the log.
         self.assertNotIn("127.0.0.1", logs.output[0])
@@ -546,10 +549,13 @@ class NeverConnectedRetryTest(SshTestCase):
 
     async def test_a_write_that_never_connected_is_tried_once_more_too(self):
         runner = self.scripted(_BANNER_TIMEOUT, (0, "", ""))
-        with self.assertLogs("paw_backend.repositories.ssh", "WARNING"):
+        with self.assertLogs("paw_backend.repositories.ssh", "WARNING") as logs:
             result = await self.run_git(["push", "origin", "main"], runner=runner)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(self.calls(), 2)
+        # A banner that never came is told apart from a TCP connection that
+        # never came up (issue #346).
+        self.assertIn("(banner_timeout after ", logs.output[0])
 
     async def test_a_second_failure_to_connect_ends_after_two_calls(self):
         runner = self.scripted(_NEVER_CONNECTED)
@@ -559,7 +565,8 @@ class NeverConnectedRetryTest(SshTestCase):
         self.assertIs(raised.exception.failure, GitFailure.SSH_UNAVAILABLE)
         self.assertEqual(self.calls(), 2)
         self.assertEqual(len(logs.output), 2)
-        self.assertIn("did not connect again; giving up", logs.output[1])
+        self.assertIn("did not connect again (connect_timeout after ", logs.output[1])
+        self.assertIn("); giving up", logs.output[1])
 
     async def test_a_255_that_may_have_reached_the_wrapper_is_not_repeated(self):
         cases = {
@@ -625,6 +632,51 @@ class NeverConnectedRetryTest(SshTestCase):
             )
         self.assertEqual((result.returncode, result.stdout), (0, "created\n"))
         self.assertEqual(self.calls(), 2)
+
+
+class PreConnectionKindTest(unittest.TestCase):
+    """Issue #346: why ``ssh`` never connected, as a closed word only."""
+
+    def test_each_line_has_its_kind(self):
+        cases = {
+            b"ssh: connect to host 127.0.0.1 port 22: Connection timed out\n": (
+                "connect_timeout"
+            ),
+            b"ssh: connect to host ::1 port 22: Operation timed out\n": (
+                "connect_timeout"
+            ),
+            b"ssh: connect to host 127.0.0.1 port 22: Connection refused\n": (
+                "connect_refused"
+            ),
+            b"ssh: connect to host 10.0.0.1 port 22: No route to host\n": "no_route",
+            b"ssh: connect to host 10.0.0.1 port 22: Network is unreachable\n": (
+                "no_route"
+            ),
+            b"Connection timed out during banner exchange\n"
+            b"Connection to 127.0.0.1 port 22 timed out\n": "banner_timeout",
+            b"banner exchange: Connection to 127.0.0.1 port 22: "
+            b"Connection timed out\n": "banner_timeout",
+            b"kex_exchange_identification: read: Connection reset by peer\n"
+            b"Connection reset by 127.0.0.1 port 22\n": "banner_closed",
+            b"kex_exchange_identification: Connection closed by remote host\n"
+            b"Connection closed by 127.0.0.1 port 22\n": "banner_closed",
+            b"banner exchange: Connection to 127.0.0.1 port 22: Broken pipe\n": (
+                "banner_closed"
+            ),
+        }
+        for stderr, kind in cases.items():
+            with self.subTest(stderr):
+                self.assertEqual(ssh_pre_connection_kind(b"", stderr), kind)
+
+    def test_anything_that_may_have_run_has_no_kind(self):
+        for stdout, stderr in (
+            (b"", b""),
+            (b"out", b"Connection timed out during banner exchange\n"),
+            (b"", b"Connection reset by 127.0.0.1 port 22\n"),
+            (b"", b"Permission denied (publickey).\n"),
+        ):
+            with self.subTest(stderr):
+                self.assertIsNone(ssh_pre_connection_kind(stdout, stderr))
 
 
 @requires_git
