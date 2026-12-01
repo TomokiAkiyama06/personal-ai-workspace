@@ -23,6 +23,13 @@ kept, logged or returned):
   that started and did not stop is open (:attr:`ClaudeStream.turn_open`): it
   was not reported, so a ``result`` then is refused (``turn_open``) and the
   adapter refuses the end of the output then too.
+* a ``content_block_start`` of a ``tool_use`` of a PAW tool (#304): the
+  model's call of a PAW tool, each once (by its id), and the model call it
+  came in. The adapter matches them to the bridge's calls
+  (:attr:`ClaudeStream.calls_seen`) and reads on after the bridge ended
+  until the model call of the last one is reported
+  (:attr:`ClaudeStream.call_counted`): the CLI calls the tool before it
+  writes that call's ``message_stop``.
 * ``system`` / ``api_retry``: its ``error`` category (``authentication_failed``
   and the like are an expired credential, ``rate_limit`` a rate limit).
 * ``result``: the session's totals from ``modelUsage`` (every model, subagents
@@ -160,6 +167,9 @@ class ClaudeStream:
         self._output: dict[str, int] = {}
         self._current: str | None = None
         self._counted: set[str] = set()
+        # The PAW tool calls (``tool_use`` ids) and the model call of the last.
+        self._call_ids: set[str] = set()
+        self._last_call: str | None = None
         self.initialized = False
         self.answer: str | None = None
         #: The fallbacks the CLI reported, in order, each once (#325).
@@ -180,6 +190,16 @@ class ClaudeStream:
         """A model call started (``message_start``) and has not stopped: it
         has not been reported."""
         return self._current is not None
+
+    @property
+    def calls_seen(self) -> int:
+        """The PAW tool calls the stream showed (each once)."""
+        return len(self._call_ids)
+
+    @property
+    def call_counted(self) -> bool:
+        """The model call that made the last PAW tool call was reported."""
+        return self._last_call is not None and self._last_call in self._counted
 
     def feed(self, line: bytes | str) -> Turn | Totals | Retry | None:
         """Read one line; return what it says that matters, or ``None``."""
@@ -317,6 +337,19 @@ class ClaudeStream:
             self._current = message_id
             if message_id not in self._counted:
                 self._open[message_id] = input_tokens
+            return None
+        if kind == "content_block_start":
+            block = event.get("content_block")
+            if (
+                self._current is not None
+                and isinstance(block, dict)
+                and block.get("type") == "tool_use"
+                and block.get("name") in self._expected
+                and isinstance(block.get("id"), str)
+                and block["id"] not in self._call_ids
+            ):
+                self._call_ids.add(block["id"])
+                self._last_call = self._current
             return None
         if kind == "message_delta":
             usage = event.get("usage")

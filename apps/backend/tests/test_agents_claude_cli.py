@@ -26,7 +26,12 @@ import uuid
 from pathlib import Path
 
 from paw_backend.agents.claude_cli import ClaudeCliRuntime, ClaudeSessionAdapter
-from paw_backend.agents.claude_stream import ClaudeStream, StreamRefused, paw_tool_names
+from paw_backend.agents.claude_stream import (
+    ClaudeStream,
+    StreamRefused,
+    Turn,
+    paw_tool_names,
+)
 from paw_backend.agents.cli_session import SubprocessLauncher, UnitNotStoppedError
 from paw_backend.connections import (
     AgentSessionRequest,
@@ -102,11 +107,17 @@ class ClaudeCase(unittest.IsolatedAsyncioTestCase):
         self.pairs = None
         self.models = None
         self.model = "claude-sonnet-5"
+        # The adapter's ``drain_seconds`` (#304; ``None``: its default). A
+        # scenario whose ``submit`` no model call showed (no ``tool_use``)
+        # is read on this long after it.
+        self.drain = 1.0
 
     def adapter(self):
+        extra = {} if self.drain is None else {"drain_seconds": self.drain}
         return ClaudeSessionAdapter(
             SubprocessLauncher(),
             verified_models=self.pairs,
+            **extra,
             executable=(
                 sys.executable,
                 "-I",
@@ -169,7 +180,7 @@ class SubmitTest(ClaudeCase):
     async def test_a_submit_ends_the_session_and_is_the_outcome(self):
         outcome = await self.run_node(
             [
-                {"turn": [100, 10]},
+                {"turn": [100, 10], "tool_use": "submit"},
                 {"call": "submit", "arguments": {"summary": "It is in parse.py"}},
                 {"turn": [5, 1]},
                 {"sleep": 30},
@@ -394,6 +405,7 @@ class OutOfMemoryTest(ClaudeCase):
 
         return ClaudeSessionAdapter(
             OomLauncher(),
+            drain_seconds=self.drain,
             executable=(
                 sys.executable,
                 "-I",
@@ -448,6 +460,7 @@ class UnstoppedTest(ClaudeCase):
         def adapter():
             return ClaudeSessionAdapter(
                 StuckLauncher(),
+                drain_seconds=self.drain,
                 executable=(
                     sys.executable,
                     "-I",
@@ -490,6 +503,7 @@ class UnstoppedTest(ClaudeCase):
         def adapter():
             return ClaudeSessionAdapter(
                 SlowStuckLauncher(),
+                drain_seconds=self.drain,
                 executable=(
                     sys.executable,
                     "-I",
@@ -560,6 +574,106 @@ class EarlySubmitTest(ClaudeCase):
         self.assertEqual(self.connections.raw.failure.value, "invalid_response")
         self.assertFalse(outcome.ok)
         self.assertEqual(outcome.error_class, "ValueError")
+
+
+class SubmitUsageTest(ClaudeCase):
+    """Issue #304: the real CLI (2.1.312) calls ``submit`` before it writes
+    the ``message_stop`` of the model call that made it. The adapter reads on
+    after the bridge ended until that call is reported (at most
+    ``drain_seconds``), and counts it once."""
+
+    async def test_the_submitting_call_is_reported_after_the_bridge_ended(self):
+        outcome = await self.run_node(
+            [
+                {"turn": [100, 10]},
+                {"turn": [1300, 24], "tool_use": "submit", "open": True},
+                {"call": "submit", "arguments": {"summary": "ok"}},
+                {"sleep": 0.3},  # the bridge has ended by now
+                {"close": True},
+                {"turn": [5, 1]},  # the CLI goes on: never read
+                {"sleep": 30},
+            ]
+        )
+        self.assertTrue(outcome.ok)
+        self.assertEqual(outcome.result.summary, "ok")
+        self.assertEqual(self.connections.turns, [(100, 10), (1300, 24)])
+        self.assertIsNone(self.connections.raw.failure)
+
+    async def test_a_planner_call_is_reported_too(self):
+        plan = {
+            "nodes": [{"key": "impl", "role": "worker", "title": "Fix", "goal": "Fix"}]
+        }
+        outcome = await self.run_node(
+            [
+                {"turn": [1298, 24], "tool_use": "submit_plan", "open": True},
+                {
+                    "call": "submit_plan",
+                    "arguments": {"summary": "One node", "plan": plan},
+                },
+                {"sleep": 0.3},
+                {"close": True},
+                {"sleep": 30},
+            ],
+            role=NodeRole.PLANNER,
+        )
+        self.assertTrue(outcome.ok)
+        self.assertEqual(self.connections.turns, [(1298, 24)])
+
+    async def test_a_call_reported_before_the_bridge_ended_is_counted_once(self):
+        await self.run_node(
+            [
+                {"turn": [100, 10], "tool_use": "submit", "open": True},
+                {"close": True},
+                {"call": "submit", "arguments": {"summary": "ok"}},
+                {"sleep": 30},
+            ]
+        )
+        self.assertEqual(self.connections.turns, [(100, 10)])
+
+    async def test_a_call_that_never_stops_ends_the_drain_in_time(self):
+        self.drain = 0.5
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        outcome = await self.run_node(
+            [
+                {"turn": [100, 10], "tool_use": "submit", "open": True},
+                {"call": "submit", "arguments": {"summary": "ok"}},
+                {"sleep": 30},
+            ]
+        )
+        self.assertLess(loop.time() - started, 20)
+        self.assertTrue(outcome.ok)
+        self.assertEqual(self.connections.turns, [])
+        self.assertIsNone(self.connections.raw.failure)
+
+    async def test_a_false_answer_in_the_drain_stops_the_cli(self):
+        await self.run_node(
+            [
+                {"turn": [100, 10], "tool_use": "submit", "open": True},
+                {"call": "submit", "arguments": {"summary": "ok"}},
+                {"sleep": 0.3},
+                {"close": True},
+                {"sleep": 30},
+            ],
+            budget=50,
+        )
+        self.assertEqual(self.connections.turns, [(100, 10)])
+        self.assertIsNone(self.connections.raw.failure)
+
+    async def test_a_malformed_report_in_the_drain_is_refused(self):
+        outcome = await self.run_node(
+            [
+                {"turn": [100, 10], "tool_use": "submit", "open": True},
+                {"call": "submit", "arguments": {"summary": "ok"}},
+                {"sleep": 0.3},
+                {"line": {"type": "stream_event", "event": {"type": "message_stop"}}},
+                {"sleep": 30},
+            ]
+        )
+        # The call stopped without its output count (``turn_without_output``):
+        # as before the bridge ended, the refusal wins over the outcome.
+        self.assertEqual(self.connections.raw.failure.value, "invalid_response")
+        self.assertFalse(outcome.ok)
 
 
 class ReportTest(ClaudeCase):
@@ -816,6 +930,40 @@ class StreamTest(unittest.TestCase):
             "message": {"id": "msg_2", "usage": {"output_tokens": 1}},
         }
         self.assertIsNone(stream.feed(json.dumps(assistant)))
+
+    def test_the_paw_tool_calls_and_their_model_call(self):
+        # #304: the PAW tool calls are seen once each, and ``call_counted``
+        # says the model call of the last one was reported.
+        stream = ClaudeStream(paw_tool_names(["submit"]))
+
+        def event(body):
+            return json.dumps({"type": "stream_event", "event": body})
+
+        def block(call_id, name="mcp__paw__submit", kind="tool_use"):
+            content = {"type": kind, "id": call_id, "name": name, "input": {}}
+            return event({"type": "content_block_start", "content_block": content})
+
+        start = event(
+            {
+                "type": "message_start",
+                "message": {"id": "msg_1", "usage": {"input_tokens": 5}},
+            }
+        )
+        delta = event({"type": "message_delta", "usage": {"output_tokens": 2}})
+        stop = event({"type": "message_stop"})
+        # A block outside a model call, another tool or a text block: none.
+        stream.feed(block("toolu_0"))
+        stream.feed(start)
+        stream.feed(block("toolu_x", name="EndConversation"))
+        stream.feed(block("toolu_t", kind="text"))
+        self.assertEqual(stream.calls_seen, 0)
+        stream.feed(block("toolu_1"))
+        stream.feed(block("toolu_1"))  # the same call again
+        self.assertEqual(stream.calls_seen, 1)
+        self.assertFalse(stream.call_counted)
+        stream.feed(delta)
+        self.assertEqual(stream.feed(stop), Turn(5, 2))
+        self.assertTrue(stream.call_counted)
 
     def test_the_result_totals(self):
         stream = ClaudeStream(frozenset())

@@ -69,9 +69,34 @@ def main() -> int:
     report["listed"] = listed
     save()
 
+    # The model calls still open (``"open": true``): each one's id, output
+    # count and tool, closed by ``{"close": true}`` (the last one first).
+    pending = []
+
+    def close(message_id, output_tokens, tool):
+        out({"type": "stream_event", "event": {"type": "content_block_stop"}})
+        # As 2.1.312 writes it: the ``assistant`` message (a placeholder
+        # usage) before the call's ``message_delta`` and ``message_stop``.
+        content = [] if tool is None else [{"type": "tool_use", "name": tool}]
+        out(
+            {
+                "type": "assistant",
+                "message": {
+                    "id": message_id,
+                    "content": content,
+                    "usage": {"input_tokens": 1, "output_tokens": 1},
+                },
+            }
+        )
+        delta = {"type": "message_delta", "usage": {"output_tokens": output_tokens}}
+        out({"type": "stream_event", "event": delta})
+        out({"type": "stream_event", "event": {"type": "message_stop"}})
+
     def run(actions):
         for action in actions:
-            if "turn" in action:
+            if "close" in action:
+                close(*pending.pop())
+            elif "turn" in action:
                 message_id = "msg_" + uuid.uuid4().hex
                 input_tokens, output_tokens = action["turn"]
                 start = {
@@ -87,6 +112,24 @@ def main() -> int:
                     },
                 }
                 out({"type": "stream_event", "event": start})
+                tool = None
+                if "tool_use" in action:
+                    # The model's call of a PAW tool: its block starts.
+                    tool = f"mcp__paw__{action['tool_use']}"
+                    block = {
+                        "type": "content_block_start",
+                        "index": 0,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": "toolu_" + uuid.uuid4().hex,
+                            "name": tool,
+                            "input": {},
+                        },
+                    }
+                    out({"type": "stream_event", "event": block})
+                if action.get("open"):
+                    pending.append((message_id, output_tokens, tool))
+                    continue
                 if not action.get("no_delta"):
                     delta = {
                         "type": "message_delta",
