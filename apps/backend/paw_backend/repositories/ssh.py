@@ -72,6 +72,7 @@ import re
 import shlex
 import shutil
 import stat
+import time
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -133,14 +134,27 @@ RETRY_MIN_SECONDS = 30.0
 # (OpenSSH prints the peer's address after ``kex_exchange_identification``)
 # but proves nothing alone: the packet layer prints it during a session too.
 _SSH_PRE_CONNECTION = re.compile(
-    r"ssh: connect to host [^\s]+ port [0-9]+: (?:Connection timed out"
-    r"|Connection refused|No route to host|Network is unreachable"
-    r"|Operation timed out)"
-    r"|Connection timed out during banner exchange"
-    r"|kex_exchange_identification: (?:read: Connection reset by peer"
-    r"|Connection closed by remote host)"
-    r"|banner exchange: Connection to [^\s]+ port [0-9]+: (?:Connection timed out"
-    r"|Connection reset by peer|Broken pipe)"
+    r"ssh: connect to host [^\s]+ port [0-9]+: "
+    r"(?:(?P<connect_timeout>Connection timed out|Operation timed out)"
+    r"|(?P<connect_refused>Connection refused)"
+    r"|(?P<no_route>No route to host|Network is unreachable))"
+    r"|(?P<banner_timeout>Connection timed out during banner exchange)"
+    r"|(?P<banner_closed>kex_exchange_identification: (?:read: Connection reset by peer"
+    r"|Connection closed by remote host))"
+    r"|banner exchange: Connection to [^\s]+ port [0-9]+: (?:(?P<banner_timeout_2>"
+    r"Connection timed out)|(?P<banner_closed_2>Connection reset by peer|Broken pipe))"
+)
+#: The closed words :func:`ssh_pre_connection_kind` answers with: the TCP
+#: connection timed out / was refused / had no route, or it came up but the
+#: identification (banner) exchange timed out / was closed (issue #346).
+SSH_PRE_CONNECTION_KINDS = frozenset(
+    {
+        "connect_timeout",
+        "connect_refused",
+        "no_route",
+        "banner_timeout",
+        "banner_closed",
+    }
 )
 _SSH_CONNECTION_FOLLOW_UP = re.compile(
     r"Connection (?:to [^\s]+ port [0-9]+ timed out"
@@ -148,37 +162,49 @@ _SSH_CONNECTION_FOLLOW_UP = re.compile(
 )
 
 
-def ssh_never_connected(stdout: bytes, stderr: bytes) -> bool:
-    """Whether an ``ssh`` call that exited :data:`SSH_TRANSPORT_FAILURE_CODE`
-    surely never reached the remote command (see ``_SSH_PRE_CONNECTION``):
-    nothing on stdout, and stderr only ``ssh``'s own lines of a connection that
-    was never established, at least one of them a line printed before it.
-    Anything else (another line, a remote command's output) is ``False``: the
-    command may have run."""
+def ssh_pre_connection_kind(stdout: bytes, stderr: bytes) -> str | None:
+    """Why an ``ssh`` call that exited :data:`SSH_TRANSPORT_FAILURE_CODE`
+    surely never reached the remote command (see ``_SSH_PRE_CONNECTION``), as
+    one of :data:`SSH_PRE_CONNECTION_KINDS` (the first such line's), or
+    ``None`` when it may have: nothing on stdout, and stderr only ``ssh``'s own
+    lines of a connection that was never established, at least one of them a
+    line printed before it. Anything else (another line, a remote command's
+    output) is ``None``: the command may have run. Only the closed word leaves
+    here, never stderr's text (an address, a port)."""
     if stdout or not stderr or len(stderr) > 4096:
-        return False
+        return None
     try:
         text = stderr.decode("ascii")
     except UnicodeDecodeError:
-        return False
+        return None
     lines = [line.strip() for line in text.replace("\r", "\n").split("\n")]
     lines = [line for line in lines if line]
     if not lines:
-        return False
-    before = False
+        return None
+    kind: str | None = None
     for line in lines:
-        if _SSH_PRE_CONNECTION.fullmatch(line):
-            before = True
+        match = _SSH_PRE_CONNECTION.fullmatch(line)
+        if match is not None:
+            if kind is None:
+                group = match.lastgroup
+                assert group is not None
+                kind = group.removesuffix("_2")
         elif not _SSH_CONNECTION_FOLLOW_UP.fullmatch(line):
-            return False
-    return before
+            return None
+    return kind
 
 
-def _never_connected(returncode: int, stdout: bytes, stderr: bytes) -> bool:
+def ssh_never_connected(stdout: bytes, stderr: bytes) -> bool:
+    """Whether an ``ssh`` call that exited :data:`SSH_TRANSPORT_FAILURE_CODE`
+    surely never reached the remote command (:func:`ssh_pre_connection_kind`)."""
+    return ssh_pre_connection_kind(stdout, stderr) is not None
+
+
+def _never_connected(returncode: int, stdout: bytes, stderr: bytes) -> str | None:
     """``run_subprocess``'s ``never_ran`` check of an ``ssh`` call."""
-    return returncode == SSH_TRANSPORT_FAILURE_CODE and ssh_never_connected(
-        stdout, stderr
-    )
+    if returncode != SSH_TRANSPORT_FAILURE_CODE:
+        return None
+    return ssh_pre_connection_kind(stdout, stderr)
 
 
 #: The SSH wrapper's refusals (``deploy/ssh-git-wrapper``, Decision 0063, which
@@ -535,6 +561,7 @@ class SshGitRunner:
             remote_command=command,
         )
         for attempt in (1, 2):
+            started = time.monotonic()
             result = await run_subprocess(
                 argv,
                 env={"PATH": self._path},
@@ -550,26 +577,39 @@ class SshGitRunner:
             # remote command (a read or a write alike) never started, so
             # running it again cannot run it twice (issue #346). A 255 that
             # may have reached the wrapper is never repeated.
-            if not result.not_run or not _may_retry(name, attempt):
+            if not result.not_run or not _may_retry(
+                name,
+                attempt,
+                kind=result.not_run_kind,
+                seconds=time.monotonic() - started,
+            ):
                 break
         raise GitCommandError(name, GitFailure.SSH_UNAVAILABLE)
 
 
-def _may_retry(name: str, attempt: int) -> bool:
+def _may_retry(name: str, attempt: int, *, kind: str | None, seconds: float) -> bool:
     """Whether a call that never connected on its ``attempt`` is tried once
     more: only after the first, and only while the tool call's deadline leaves
     :data:`RETRY_MIN_SECONDS` (nothing here extends it). Logged with the
-    sub-command name only: no argument, path or ``ssh`` output."""
+    sub-command name, the closed ``kind`` of why ``ssh`` never connected
+    (:data:`SSH_PRE_CONNECTION_KINDS`) and how long the attempt took: no
+    argument, path or ``ssh`` output (issue #346: a TCP connection that never
+    came up and a banner that never came point at different causes)."""
+    why = f"{kind or 'unknown'} after {seconds:.1f}s"
     if attempt != 1:
-        logger.warning("git %s over ssh did not connect again; giving up", name)
+        logger.warning(
+            "git %s over ssh did not connect again (%s); giving up", name, why
+        )
         return False
     left = time_left()
     if left is not None and left < RETRY_MIN_SECONDS:
         logger.warning(
-            "git %s over ssh did not connect; no time left to try again", name
+            "git %s over ssh did not connect (%s); no time left to try again",
+            name,
+            why,
         )
         return False
-    logger.warning("git %s over ssh did not connect; trying once more", name)
+    logger.warning("git %s over ssh did not connect (%s); trying once more", name, why)
     return True
 
 
