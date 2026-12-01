@@ -71,6 +71,20 @@ over HTTP (issue #185, Decision 0067 Approved; the screens of PAW-062, #48).
   node a capability that writes, and the task is ``completed`` when its DAG
   succeeded (no evaluation, no pull request), the summary of each node kept in
   its ``complete`` event. The answer's ``read_only`` says which a task is.
+  ``agent_models`` (optional; issue #341, Decision 0103, 1 A and 4 A, 1) chooses
+  the task's model of a CLI kind (``codex`` / ``claude``) out of the models the
+  Admin's policy allows now (``GET /task-models``); a kind not chosen gets the
+  default of the moment. They are resolved to names and kept with the task
+  (``task_agent_models``) for all its planner calls, nodes, retries and
+  escalations; a model that is not allowed now, or one of a kind the
+  deployment does not enable, is 422 ``model_not_allowed`` and no task is
+  created (never another model in its place). The answer's ``agent_models``
+  shows them. The creation's audit names no model (Decision 0103, 7 A).
+* ``GET /task-models`` (``tasks.list``, every human role; issue #341, Decision
+  0103, 1 A and 11 A): per CLI kind the deployment enables, the models a task
+  may choose now (with the Admin's short descriptions) and the default, from
+  the Admin's policy (the runtime configuration's model while none is stored);
+  only verified models are offered.
 * ``GET /pull-requests`` (``tasks.list``): the pull requests the tasks of those
   projects recorded, with Merge Ready as the backend judges it
   (``task_views.is_merge_ready``). There is no merge route: merging stays the
@@ -99,6 +113,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette import status
 from starlette.requests import HTTPConnection
 
+from paw_backend.agent_models import (
+    AgentModelGate,
+    ModelNotAllowedError,
+    TaskModelChoices,
+)
 from paw_backend.api.v1 import task_views as views
 from paw_backend.authz import (
     Capability,
@@ -109,6 +128,8 @@ from paw_backend.authz import (
 )
 from paw_backend.authz.policy import Policy, decide
 from paw_backend.compute.wiring import ComputeServices
+from paw_backend.connections.domain import ConnectionKind
+from paw_backend.connections.limits import MAX_MODEL_CHARS
 from paw_backend.db import Database
 from paw_backend.errors import ApiError
 from paw_backend.integration.changes import visible_text
@@ -313,6 +334,10 @@ class TaskDetailOut(TaskSummaryOut):
     created_by: uuid.UUID
     # A task that only reads (issue #279): never evaluated, no pull request.
     read_only: bool
+    # The task's model of each CLI kind (``codex`` / ``claude``), chosen or
+    # defaulted when it was created (Decision 0103, 1 A). A kind not in it
+    # runs on the runtime configuration's model.
+    agent_models: dict[str, str]
     agent: str | None
     model: str | None
     attempt: int
@@ -328,6 +353,26 @@ class TaskDetailOut(TaskSummaryOut):
     # ``available``, ``hidden`` (a repository that was in its Working Set may not
     # be read by this person), or ``none`` (no completed read-only task).
     result: Literal["none", "available", "hidden"]
+
+
+class TaskModelOut(BaseModel):
+    model: str
+    # The Admin's short description (``None``: none).
+    description: str | None
+    default: bool
+
+
+class TaskModelKindOut(BaseModel):
+    kind: str
+    # ``None``: no default is a verified model (choose one, or the kind's
+    # stages send nothing).
+    default: str | None
+    models: list[TaskModelOut]
+
+
+class TaskModelsOut(BaseModel):
+    # The kinds the deployment enables, in the canonical order.
+    kinds: list[TaskModelKindOut]
 
 
 class TaskResultNodeOut(BaseModel):
@@ -407,9 +452,46 @@ class CreateTaskRequest(BaseModel):
     # A task that only reads (issue #279, Decision 0094, 1 A): every repository
     # ``referenced``, no ``target`` needed; completed when its DAG succeeded.
     read_only: StrictBool = False
+    # The task's model of a CLI kind (Decision 0103, 1 A): one of the models the
+    # Admin's policy allows now; a kind left out gets the default.
+    agent_models: dict[
+        Literal["codex", "claude"],
+        Annotated[StrictStr, Field(min_length=1, max_length=MAX_MODEL_CHARS)],
+    ] = Field(default_factory=dict)
 
 
 # -- helpers ----------------------------------------------------------------------
+
+
+def _task_models(request: Request) -> AgentModelGate | None:
+    return getattr(request.app.state, "task_models", None)
+
+
+async def _resolve_models(request: Request, chosen: dict[str, str]) -> dict[str, str]:
+    """The models a new task keeps by kind (Decision 0103, 1 A and 4 A, 1):
+    422 ``model_not_allowed`` for a chosen one it may not use now; 503 when
+    the Admin's policy cannot be read (nothing is created)."""
+    gate = _task_models(request)
+    if gate is None:
+        if chosen:
+            raise _not_allowed()
+        return {}
+    try:
+        resolved = await gate.resolve_task_models(
+            {ConnectionKind(kind): model for kind, model in chosen.items()}
+        )
+    except ModelNotAllowedError:
+        raise _not_allowed() from None
+    except Exception:
+        logger.warning("The models of a new task could not be resolved")
+        raise ApiError(
+            503, "service_unavailable", "Service temporarily unavailable"
+        ) from None
+    return {kind.value: model for kind, model in resolved.items()}
+
+
+def _not_allowed() -> ApiError:
+    return ApiError(422, "model_not_allowed", "The model is not one a task may use now")
 
 
 def _blank(text: str) -> bool:
@@ -648,6 +730,7 @@ async def _detail(
         version=snapshot.version,
         created_by=snapshot.created_by,
         read_only=snapshot.read_only,
+        agent_models=dict(snapshot.agent_models),
         agent=snapshot.agent,
         model=snapshot.model,
         attempt=snapshot.attempt.number,
@@ -1078,6 +1161,7 @@ async def create_task(
             "invalid_command_argument",
             f"instruction must be 1 to {MAX_INSTRUCTION_LENGTH} characters",
         )
+    agent_models = await _resolve_models(request, dict(body.agent_models))
     try:
         with _task_errors():
             event = await execution.tasks.create_task(
@@ -1094,11 +1178,47 @@ async def create_task(
                 ),
                 request_key=body.request_key,
                 read_only=body.read_only,
+                agent_models=agent_models,
             )
     except _Replayed as replayed:
         # The same request again (a lost answer, a retry): the task it created.
         return await _detail(request, principal, replayed.task_id)
     return await _detail(request, principal, event.task_id)
+
+
+def _choices(choice: TaskModelChoices) -> TaskModelKindOut:
+    return TaskModelKindOut(
+        kind=choice.kind.value,
+        default=choice.default,
+        models=[
+            TaskModelOut(
+                model=entry.model,
+                description=entry.description,
+                default=entry.model == choice.default,
+            )
+            for entry in choice.models
+        ],
+    )
+
+
+@router.get(
+    "/task-models",
+    response_model=TaskModelsOut,
+    summary="The models a new task may choose per CLI kind, and the defaults",
+)
+async def list_task_models(request: Request, principal: _LIST) -> TaskModelsOut:
+    _execution(request)
+    gate = _task_models(request)
+    if gate is None:
+        return TaskModelsOut(kinds=[])
+    try:
+        choices = await gate.task_choices()
+    except Exception:
+        logger.warning("The models a task may choose could not be read")
+        raise ApiError(
+            503, "service_unavailable", "Service temporarily unavailable"
+        ) from None
+    return TaskModelsOut(kinds=[_choices(choice) for choice in choices])
 
 
 @router.get(

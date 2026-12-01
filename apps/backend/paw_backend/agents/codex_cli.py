@@ -912,7 +912,9 @@ class CodexCliRuntime:
     (``None``: every session is refused). ``models``: the gate of the CLI
     agents' models (Decision 0103, 4 A, 2: ``AgentModelGate``): a model it
     does not allow is ``model_not_allowed`` before anything is set up or sent
-    (``None``: no such check, as before it)."""
+    (``None``: no such check, as before it). ``model``: the runtime
+    configuration's; an attempt sends the task's model of the kind instead
+    (``NodeAssignment.agent_models``, Decision 0103, 1 A) when it holds one."""
 
     def __init__(
         self,
@@ -969,8 +971,11 @@ class CodexCliRuntime:
             return ErrorClassifier.outcome(
                 Failure.CLOUD_POLICY_DENIED, fallback=fallback
             )
+        # Decision 0103, 1 A and 7 A: the task's model of this kind (the
+        # configured one for a task that holds none), sent and recorded as is.
+        model = assignment.agent_models.get(ConnectionKind.CODEX.value, self._model)
         if self._models is not None and (
-            await self._models.allows(ConnectionKind.CODEX, self._model) is not True
+            await self._models.allows(ConnectionKind.CODEX, model) is not True
         ):
             # Decision 0103, 4 A, 2: before the gate and the placement's
             # record; never another model in its place.
@@ -998,7 +1003,7 @@ class CodexCliRuntime:
                         lost.append(True)
 
                 request = SessionRequest(
-                    self._model,
+                    model,
                     _PURPOSES[assignment.role],
                     task,
                     self._timeout,
@@ -1011,7 +1016,7 @@ class CodexCliRuntime:
                         kind=ConnectionKind.CODEX,
                         request=request,
                         agent=AGENT,
-                        model=self._model,
+                        model=model,
                     )
                 except RuntimeFailure as refused:
                     return ErrorClassifier.outcome(refused.failure, fallback=fallback)

@@ -92,8 +92,9 @@ import math
 import re
 import sys
 import uuid
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timedelta
+from types import MappingProxyType
 from typing import Any, Protocol
 
 from sqlalchemy import (
@@ -153,6 +154,9 @@ from paw_backend.tasks.errors import (
     WorkingSetConflictError,
 )
 from paw_backend.tasks.models import (
+    TASK_MODEL_KINDS,
+    TASK_MODEL_SQL_PATTERN,
+    TaskAgentModelRow,
     TaskAttemptRepositoryRow,
     TaskAttemptRow,
     TaskEventRow,
@@ -481,6 +485,28 @@ def _text(name: str, value: object, limit: int) -> str:
 
 def _optional_text(name: str, value: object, limit: int) -> str | None:
     return None if value is None else _text(name, value, limit)
+
+
+_TASK_MODEL = re.compile(TASK_MODEL_SQL_PATTERN)
+
+
+def _agent_models(value: object) -> dict[str, str]:
+    """The checked models of a new task by CLI kind (Decision 0103, 1 A): a
+    mapping of a kind's value (``TASK_MODEL_KINDS``) to a model name of the
+    stored shape. The caller resolved and allowed them (``api/v1/tasks.py``
+    asks ``AgentModelGate.resolve_task_models``); this checks the shape only."""
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise InvalidCommandArgumentError("agent_models must be a mapping")
+    checked: dict[str, str] = {}
+    for kind, model in value.items():
+        if type(kind) is not str or kind not in TASK_MODEL_KINDS:
+            raise InvalidCommandArgumentError("agent_models names an unknown kind")
+        if type(model) is not str or not _TASK_MODEL.fullmatch(model):
+            raise InvalidCommandArgumentError("agent_models holds a malformed model")
+        checked[kind] = model
+    return checked
 
 
 def _uuid(name: str, value: object) -> uuid.UUID:
@@ -813,6 +839,7 @@ class TaskService:
         in_transaction: InTransactionStep | None = None,
         request_key: str | None = None,
         read_only: bool = False,
+        agent_models: Mapping[str, str] | None = None,
     ) -> TaskEvent:
         """Create a queued task (attempt 1) and its ``create`` event.
 
@@ -860,6 +887,16 @@ class TaskService:
         (``domain.READ_ONLY_TRANSITIONS``). The ``create`` event says so
         (``detail["read_only"]``). The orchestrator refuses a plan with a Worker
         node for it and gives its nodes no capability that writes.
+
+        ``agent_models`` (``None`` or a mapping of a CLI kind's value,
+        ``"codex"`` / ``"claude"``, to a model name; revision ``0342``,
+        Decision 0103, 1 A) are the task's models, written with the task
+        (``task_agent_models``) and never changed afterwards: its planner
+        calls, nodes, retries and escalations use them. The caller has
+        resolved them (the default of the moment for a kind not chosen) and
+        checked them against the Admin's policy; a kind without one runs on
+        the runtime configuration's model. No model name is put in the
+        ``create`` event (Decision 0103, 7 A).
         """
         project_id = _uuid("project_id", project_id)
         created_by = _uuid("created_by", created_by)
@@ -870,6 +907,7 @@ class TaskService:
         working_set = _working_set(repositories, read_only=read_only)
         agent = _optional_text("agent", agent, MAX_NAME_LENGTH)
         model = _optional_text("model", model, MAX_NAME_LENGTH)
+        models = _agent_models(agent_models)
         if in_transaction is not None and not callable(in_transaction):
             raise InvalidCommandArgumentError("in_transaction must be callable")
         if request_key is not None and (
@@ -935,6 +973,12 @@ class TaskService:
             session.add_all(members)
             await session.flush()
             session.add_all(_attempt_rows_for(task.id, 1, members, now))
+            session.add_all(
+                TaskAgentModelRow(
+                    task_id=task.id, kind=kind, model=name, created_at=now
+                )
+                for kind, name in models.items()
+            )
             await session.flush()
             event = await self._append_event(
                 session,
@@ -2082,6 +2126,13 @@ class TaskService:
                 .all()
             )
             members = await self._members(session, task.id)
+            agent_models = (
+                await session.execute(
+                    select(TaskAgentModelRow.kind, TaskAgentModelRow.model).where(
+                        TaskAgentModelRow.task_id == task.id
+                    )
+                )
+            ).all()
             step = await self._latest_step(session, task.id, task.attempt)
             logs = (
                 (
@@ -2147,6 +2198,9 @@ class TaskService:
                 tool_invocations=tuple(_tool(row) for row in invocations),
                 working_set=tuple(_working_set_repository(row) for row in members),
                 read_only=task.read_only,
+                agent_models=MappingProxyType(
+                    {kind: name for kind, name in agent_models}
+                ),
             )
 
     @staticmethod

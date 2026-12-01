@@ -82,6 +82,8 @@ EXPECTED = {
     # The state of a repository in an attempt is ``task_attempt_repositories``
     # (revision 0085): an attempt row is only ever added.
     "task_attempts": ({"SELECT", "INSERT"}, set()),
+    # The task's models (revision 0342, Decision 0103, 1 A): never changed.
+    "task_agent_models": ({"SELECT", "INSERT"}, set()),
     "task_repositories": (
         {"SELECT", "INSERT"},
         {

@@ -176,6 +176,8 @@ class CodexCase(unittest.IsolatedAsyncioTestCase):
         self.pairs = None
         self.models = None
         self.model = "gpt-5.5-codex"
+        # Decision 0103, 1 A: the task's models (``NodeAssignment.agent_models``).
+        self.agent_models = {}
 
     def adapter(
         self, *, verified=frozenset({VERSION}), credentials=True, catalogs=None
@@ -242,6 +244,7 @@ class CodexCase(unittest.IsolatedAsyncioTestCase):
             roots={},
             placement=self.placement,
             connections=self.connections,
+            agent_models=self.agent_models,
         )
         run = runtime.run_as_fallback if fallback else runtime.run_node
         return await asyncio.wait_for(run(assignment), 60)
