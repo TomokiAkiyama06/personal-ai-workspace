@@ -2,7 +2,7 @@
 0107, 1 A and 2 A).
 
 Revision ID: 0364
-Revises: 0341
+Revises: 0342
 Create Date: 2026-12-01
 
 Decision 0107 (approved 2026-12-01) lets a Manager (and the Owner / Admin)
@@ -53,7 +53,7 @@ refused while a removed repository exists (its row would become a registered
 repository again, and its name may now belong to another one): development and
 test only.
 
-The revision names the issue (0364 after 0341) rather than the next number of
+The revision names the issue (0364 after 0342) rather than the next number of
 the chain: whichever of this and another revision written on the same head
 merges second re-chains its ``down_revision``.
 """
@@ -66,7 +66,7 @@ from alembic import op
 from paw_backend.db_roles import configured_app_role
 
 revision: str = "0364"
-down_revision: str | Sequence[str] | None = "0341"
+down_revision: str | Sequence[str] | None = "0342"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

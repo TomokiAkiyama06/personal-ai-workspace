@@ -1,7 +1,7 @@
 """Revision 0364: removing a repository keeps its row (issue #364, Decision 0107,
 1 A and 2 A).
 
-* the revision follows 0341 and is not ``expand`` (the release before it lists
+* the revision follows 0342 and is not ``expand`` (the release before it lists
   a removed repository as registered); the values it writes out are the
   models';
 * offline, the upgrade adds the columns, the foreign key spelled with a space,
@@ -52,8 +52,8 @@ def previous_revision() -> str:
 
 
 class ValuesTest(unittest.TestCase):
-    def test_it_follows_the_agent_model_policies(self):
-        self.assertEqual(previous_revision(), "0341")
+    def test_it_follows_the_task_agent_models(self):
+        self.assertEqual(previous_revision(), "0342")
 
     def test_a_rollback_does_not_keep_this_schema(self):
         # The release before 0364 does not know ``removed_at``: it would list a
