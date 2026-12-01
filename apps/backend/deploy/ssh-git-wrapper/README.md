@@ -113,16 +113,25 @@ Issue #285。Backend の User（`paw`）は他の User の Home に Directory �
 ```text
 paw-dir/v1 mkdir <root>/<project directory>/<repository name>
 paw-dir/v1 rmdir <root>/<project directory>/<repository name>
+paw-dir/v1 rmtree <root>/<project directory>/<repository name> <st_dev> <st_ino>
 ```
 
 - Path は正規の絶対 Path で、Root（`--root=`。設定の綴りか、Symbolic Link を解決した綴り）の **ちょうど 2 段下**。2 つの名前は `[A-Za-z0-9][A-Za-z0-9._-]{0,254}`（`.` で始まらないので、`.paw-worktrees` や `.git` には作れない）。外れれば 126（`bad_path`・`path_outside_root`・`bad_arguments`・`bad_protocol`）。
 - Root がなければ `root_unavailable`、その User の物でないか `o+w` なら `root_unsafe`（Wrapper は Root を作らない。配備が作る）。
 - `mkdir`: Root から 1 段ずつ `O_NOFOLLOW` で開く。Project の Directory はなければ作り、あればそのまま使う（変えない）。作るときは Root と同じだけ辿れるようにし、それ以上は与えない（umask に依らない）: Root に Access ACL があれば（配備の `setfacl -m u:paw:x <home>/workspaces`）、その ACL の所有者以外の Entry を `x` だけに削ったものを付ける（例: `drwx--x---+`、`user:paw:--x`。`paw` は中の Checkout を `lstat` でき、一覧は見えない。他の User は何もできない）。ACL がなければ Mode は `0700` に Root の Group / Other の `x` だけを足したもの。継いだ Default ACL は Project の Directory からも Checkout からも外す（git が Checkout の中に作る Directory に `paw` の Entry が広がらない）。どちらもその User の物で `o+w` でないこと。Checkout の Directory は必ず新しく作る（Mode `0700`、ACL なし）。既に何かあれば（Directory・File・Symbolic Link のどれでも）`exists` で、再利用も、Link を辿ることもしない。
 - `rmdir`: 失敗した登録の後始末。同じく `O_NOFOLLOW` で辿り、**空の** Checkout の Directory だけを消す（中身があれば `not_empty` で消さない。Project の Directory は消さない）。既にないなら成功。
+- `rmtree`（[Decision 0107](../../../../docs/decisions/0107-remove-repository-from-project.md) の 2 A、Issue #364）: Project から外した Repository の Managed Checkout を、中身ごと消す。Wrapper の唯一の再帰的な削除で、次の制限つき（Human の承認、2026-12-01）:
+  - Path の規則は `mkdir` / `rmdir` と同じ（Root のちょうど 2 段下、`.` で始まらない名前）。後ろの 2 語は Backend が `ready` の時に記録した Checkout の `(st_dev, st_ino)`（10 進、先頭の 0 や符号なし）。外れれば 126（`bad_arguments`・`bad_protocol`）。
+  - Root から 1 段ずつ `O_NOFOLLOW` で開き、Project と Checkout の Directory がその User の物で `o+w` でないこと（`symlink`・`not_a_directory`・`not_owner`・`world_writable`。何も消さない）。
+  - 開いた Checkout の `(st_dev, st_ino)` が引数と違えば `changed`（何も消さない。差し替えた Directory は消さない）。Checkout 自体が Mount Point（Project と `st_dev` が違うか、`/proc/self/mountinfo` にある）なら `mount_point`（何も消さない）。`/proc/self/mountinfo` が読めなければ何も消さず 126（`os_error`）。
+  - 中は開いた fd から `dir_fd` と `O_NOFOLLOW` で辿る（再帰なし）。Symbolic Link は Link 自体を消し、先を辿らない。`lstat` の後に開いた Directory が同じ `(st_dev, st_ino)` でなければ（途中の差し替え）触らない。`st_dev` が違う Directory と Mount Point（Bind Mount を含む）は残して `mount_point`、他の User の Directory や消せない物は残して `partial`。その User の `u+rwx` のない Directory（読み取り専用の Module Cache など）は `u+rwx` を足してから消す。最後に Checkout を `rmdir` する。Project の Directory は消さない。`.paw-worktrees` の下の Task の Worktree には触らない（Decision 0107 の未決の 1）。
+  - 答え: `removed`・`absent`（Project の Directory ごとない場合も）が終了コード 0、`changed`・`partial`・`mount_point` と上の Path の問題が 1。Path の問題（`symlink` など）は Backend では `rejected`。`not_found` は使わない（開けない Directory を「ない」とは言わない: `EACCES` などは 126 の `os_error`）。
+  - 危険（Decision 0107 のリスク）: 乗っ取られた Backend は、DB に記録した識別と一致する Managed Checkout を消せる。DB も乗っ取られていれば、Root の 2 段下の任意の Directory の識別を（`paw` が `lstat` で読めるので）読んで消せる。
 - 答え: 成功は終了コード 0 と stdout の `created` / `removed`。Path の問題は終了コード **1** と stdout の 1 語（`exists`・`symlink`・`not_owner`・`world_writable`・`not_a_directory`・`not_found`・`not_empty`）で、Backend は同じ名前の `path_rejected` にする。126 と 255 は Path の問題ではない（Backend は `git_failed` / `ssh_unavailable`）。
 - Log: `accepted user=alice directory=mkdir`／`rejected user=alice directory=mkdir reason=exists`。Path は書かない。
-- **入れ替えの順番**: Wrapper を先に。古い Wrapper は `paw-dir/v1` を `bad_protocol`（126）で断り、新しい Backend の Managed Checkout は `git_failed` で失敗する（何も作られない）。
+- **入れ替えの順番**: Wrapper を先に。古い Wrapper は `paw-dir/v1` を `bad_protocol`（126）で断り、新しい Backend の Managed Checkout は `git_failed` で失敗する（何も作られない）。`rmtree` も同じで、Decision 0107 の前の Wrapper は `bad_arguments`（126）で断り、Backend は作業コピーを「消せなかった」（`error`）として行を残す（何も消えない）。Wrapper を入れ直した後、同じ「外す」の要求を繰り返せば消える。
 - 確認（Human。`paw` の Shell で上の `paw_ssh` を使う）: `paw_ssh "paw-dir/v1 mkdir $W/check-dir/x"` → `created`・`exit=0`、`stat -c '%U %a' $W/check-dir $W/check-dir/x` が `alice 710`・`alice 700`（`$W` が ACL で `paw` に `x` を与えた `0700` のとき。`getfacl $W/check-dir` に `user:paw:--x` があり Default ACL がない。`getfacl $W/check-dir/x` に Named User の Entry がない）。もう一度 → `exists`・`exit=1`。`paw_ssh "paw-dir/v1 rmdir $W/check-dir/x"` → `removed`・`exit=0`。`paw_ssh "paw-dir/v1 mkdir /home/bob/workspaces/p/x"`・`"paw-dir/v1 mkdir $W/.paw-worktrees/x"` → `exit=126`。確認の後 `alice` で `rmdir $W/check-dir`。
+- `rmtree` の確認（Human。Wrapper の更新の後）: `paw_ssh "paw-dir/v1 mkdir $W/check-dir/x"` の後、`alice` で `touch $W/check-dir/x/f; ln -s $HOME $W/check-dir/x/home-link` とし、`stat -c '%d %i' $W/check-dir/x` の 2 つの数を `D I` とする。`paw_ssh "paw-dir/v1 rmtree $W/check-dir/x D $((I+1))"` → `changed`・`exit=1`（何も消えない）。`paw_ssh "paw-dir/v1 rmtree $W/check-dir/x D I"` → `removed`・`exit=0`（`$HOME` は残る）。もう一度 → `absent`・`exit=0`。`paw_ssh "paw-dir/v1 rmtree $W/check-dir D I"` → `exit=126`。確認の後 `alice` で `rmdir $W/check-dir`。
 
 上の形以外の `push`、`fetch`・`pull`・`checkout`・`switch`・`reset`・`rebase`・`commit`・`branch`・`gc`・`submodule` など、表にないものはすべて拒否する。
 

@@ -18,6 +18,9 @@ test process's own user, in temporary directories only (no second Linux user, no
 * :class:`DirectoryEndToEndTest` puts the real wrapper behind
   ``SshCheckoutDirectories`` (the fake ``sshd`` of ``test_ssh_git_wrapper``) and
   clones into the directory it made, through the same wrapper.
+* :class:`TreePlanTest` / :class:`TreeMainTest` / the ``remove_tree`` tests of
+  :class:`DirectoryEndToEndTest`: ``paw-dir/v1 rmtree`` (Decision 0107, 2 A).
+  What it deletes and leaves is ``tests/test_checkout_tree_removal.py``.
 """
 
 import contextlib
@@ -31,6 +34,7 @@ import stat
 import struct
 import sys
 import unittest
+import unittest.mock
 import uuid
 
 from paw_backend.repositories import (
@@ -42,6 +46,7 @@ from paw_backend.repositories import (
     PathRejectedError,
     RepositoryPolicy,
 )
+from paw_backend.repositories.directories import TreeRemoval
 from paw_backend.repositories.ssh import (
     DIRECTORY_TAG,
     SshCheckoutDirectories,
@@ -135,12 +140,14 @@ class DirectoryTestCase(unittest.TestCase):
             call(*args, **kwargs)
         self.assertEqual(caught.exception.reason, reason)
 
-    def run_main(self, op, path, *, original=None):
+    def run_main(self, op, path, *, original=None, identity=None):
         logged = []
         stdout, stderr = io.StringIO(), io.StringIO()
         environment = {
             "SSH_ORIGINAL_COMMAND": (
-                build_directory_command(op, path) if original is None else original
+                build_directory_command(op, path, identity)
+                if original is None
+                else original
             )
         }
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
@@ -557,6 +564,68 @@ class DirectoryEndToEndTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.problem, PathProblem.SYMLINK)
         self.assertEqual(os.listdir(outside), [])
 
+    async def test_remove_tree_deletes_the_clone_as_the_account(self):
+        self.world.make_bare("acme", "tool", {"README.md": "hello\n"})
+        runner = self.runner()
+        directories = SshCheckoutDirectories(runner, timeout_s=60)
+        await directories.create(self.checkout, self.account)
+        await GitClient(runner, RepositoryPolicy()).clone(
+            "https://github.com/acme/tool.git", self.checkout, self.account
+        )
+        info = os.lstat(self.checkout)
+        identity = (info.st_dev, info.st_ino)
+        outside = f"{self.world.root}/outside"
+        os.makedirs(outside)
+        fs.write(outside, "keep.txt", "keep\n")
+        os.symlink(outside, f"{self.checkout}/link")
+
+        os.rename(self.checkout, f"{self.root}/{PROJECT}/moved")
+        os.makedirs(self.checkout)
+        self.assertEqual(
+            await directories.remove_tree(self.checkout, self.account, identity),
+            TreeRemoval.CHANGED,
+        )
+        os.rmdir(self.checkout)
+        os.rename(f"{self.root}/{PROJECT}/moved", self.checkout)
+
+        self.assertEqual(
+            await directories.remove_tree(self.checkout, self.account, identity),
+            TreeRemoval.REMOVED,
+        )
+        self.assertFalse(fs.lexists(self.checkout))
+        self.assertEqual(fs.read(outside, "keep.txt"), "keep\n")
+        self.assertTrue(fs.isdir(f"{self.root}/{PROJECT}"))
+        self.assertEqual(
+            await directories.remove_tree(self.checkout, self.account, identity),
+            TreeRemoval.ABSENT,
+        )
+
+    async def test_remove_tree_reads_only_the_wrappers_words(self):
+        os.makedirs(f"{self.root}/{PROJECT}")
+        os.symlink(self.world.root, self.checkout)
+        directories = SshCheckoutDirectories(self.runner(), timeout_s=60)
+        self.assertEqual(
+            await directories.remove_tree(self.checkout, self.account, (1, 2)),
+            TreeRemoval.REJECTED,
+        )
+        # A path the wrapper refuses outright (126) is not a fact about a
+        # checkout: an error, never "absent".
+        with self.assertRaises(GitCommandError) as caught:
+            await directories.remove_tree(
+                f"{self.root}/.paw-worktrees/x", self.account, (1, 2)
+            )
+        self.assertEqual(caught.exception.failure, GitFailure.NONZERO_EXIT)
+        for answer in ("removed", "absent\nextra", "gone", ""):
+            fake = f"{self.world.root}/fake-{len(answer)}.py"
+            fs.write(
+                fake,
+                f"import sys\nsys.stdout.write({answer!r} + '\\n')\nsys.exit(1)\n",
+            )
+            with self.subTest(answer=answer), self.assertRaises(GitCommandError):
+                await SshCheckoutDirectories(
+                    self.runner(fake), timeout_s=60
+                ).remove_tree(self.checkout, self.account, (1, 2))
+
     async def test_a_wrapper_that_does_not_know_the_tag_is_a_git_failure(self):
         # A wrapper from before Decision 0097 answers ``bad_protocol`` (126): not
         # a problem of the path, so not reported as one.
@@ -572,6 +641,158 @@ class DirectoryEndToEndTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.failure, GitFailure.NONZERO_EXIT)
         self.assertFalse(await directories.remove(self.checkout, self.account))
         self.assertFalse(fs.lexists(f"{self.root}/{PROJECT}"))
+        with self.assertRaises(GitCommandError) as caught:
+            await directories.remove_tree(self.checkout, self.account, (1, 2))
+        self.assertEqual(caught.exception.failure, GitFailure.NONZERO_EXIT)
+
+
+class TreePlanTest(DirectoryTestCase):
+    def test_the_backends_shape_is_accepted(self):
+        call = wrapper.directory_plan(
+            build_directory_command("rmtree", self.checkout, (2049, 0)), self.config
+        )
+        self.assertEqual(
+            (call.op, call.root, call.project, call.name, call.identity),
+            ("rmtree", self.root, PROJECT, "tool", (2049, 0)),
+        )
+        big = 2**64 - 1
+        call = wrapper.directory_plan(
+            build_directory_command("rmtree", self.checkout, (big, big)), self.config
+        )
+        self.assertEqual(call.identity, (big, big))
+        self.assertIsNone(self.plan("mkdir", self.checkout).identity)
+
+    def test_the_identity_is_two_canonical_numbers(self):
+        quoted = shlex.quote(self.checkout)
+        for words, reason in (
+            (f"rmtree {quoted}", "bad_protocol"),
+            (f"rmtree {quoted} 1", "bad_protocol"),
+            (f"rmtree {quoted} 1 2 3", "bad_protocol"),
+            (f"mkdir {quoted} 1 2", "bad_protocol"),
+            (f"rmdir {quoted} 1 2", "bad_protocol"),
+            (f"rmtree {quoted} -1 2", "bad_arguments"),
+            (f"rmtree {quoted} 01 2", "bad_arguments"),
+            (f"rmtree {quoted} +1 2", "bad_arguments"),
+            (f"rmtree {quoted} 1.0 2", "bad_arguments"),
+            (f"rmtree {quoted} 0x10 2", "bad_arguments"),
+            (f"rmtree {quoted} 1 ''", "bad_arguments"),
+            (f"rmtree {quoted} 1 {2**64}", "bad_arguments"),
+            (f"rmtree {quoted} 1 {'9' * 21}", "bad_arguments"),
+            (f"rmtree {quoted} 1 \u0661", "bad_arguments"),
+            (f"rm-rf {quoted} 1 2", "bad_arguments"),
+        ):
+            with self.subTest(words=words):
+                self.assert_rejected(
+                    reason,
+                    wrapper.directory_plan,
+                    f"{DIRECTORY_TAG} {words}",
+                    self.config,
+                )
+
+    def test_the_path_rule_is_the_same_as_mkdirs(self):
+        for path, reason in (
+            (self.root, "path_outside_root"),
+            (self.project, "bad_path"),
+            (f"{self.checkout}/deeper", "bad_path"),
+            (f"{self.outside}/{PROJECT}/tool", "path_outside_root"),
+            (f"{self.root}/{PROJECT}/../tool", "bad_path"),
+            (f"{self.root}/.paw-worktrees/tool", "bad_path"),
+            (f"{self.root}/{PROJECT}/.git", "bad_path"),
+            (f"{self.root}/{PROJECT}/..", "bad_path"),
+            ("/", "path_outside_root"),
+        ):
+            with self.subTest(path=path):
+                self.assert_rejected(
+                    reason,
+                    wrapper.directory_plan,
+                    f"{DIRECTORY_TAG} rmtree {shlex.quote(path)} 1 2",
+                    self.config,
+                )
+
+    def test_the_backend_sends_only_well_formed_identities(self):
+        for identity in (None, (1,), (1, 2, 3), (-1, 2), (1, 2**64), (True, 2), [1, 2]):
+            with self.subTest(identity=identity), self.assertRaises(ValueError):
+                build_directory_command("rmtree", self.checkout, identity)
+        with self.assertRaises(ValueError):
+            build_directory_command("mkdir", self.checkout, (1, 2))
+
+
+class TreeMainTest(DirectoryTestCase):
+    def make_checkout(self):
+        os.makedirs(f"{self.checkout}/.git/objects")
+        fs.write(self.checkout, "README.md", "hello\n")
+        os.symlink(self.outside, f"{self.checkout}/link")
+        info = os.lstat(self.checkout)
+        return info.st_dev, info.st_ino
+
+    def test_rmtree_removes_the_recorded_checkout(self):
+        fs.write(self.outside, "keep.txt", "keep\n")
+        identity = self.make_checkout()
+        code, out, err, logged = self.run_main(
+            "rmtree", self.checkout, identity=identity
+        )
+        self.assertEqual((code, out, err), (0, "removed\n", ""))
+        self.assertFalse(os.path.lexists(self.checkout))
+        self.assertTrue(os.path.isdir(self.project))
+        self.assertEqual(fs.read(self.outside, "keep.txt"), "keep\n")
+        self.assertEqual(logged, [f"accepted user={self.user} directory=rmtree"])
+
+        code, out, _, logged = self.run_main("rmtree", self.checkout, identity=identity)
+        self.assertEqual((code, out), (0, "absent\n"))
+        self.assertEqual(logged, [f"accepted user={self.user} directory=rmtree"])
+
+    def test_another_directory_is_changed_and_logged_without_its_path(self):
+        identity = self.make_checkout()
+        os.rename(self.checkout, f"{self.project}/old")
+        os.makedirs(self.checkout)
+        code, out, err, logged = self.run_main(
+            "rmtree", self.checkout, identity=identity
+        )
+        self.assertEqual((code, out, err), (1, "changed\n", ""))
+        self.assertTrue(os.path.isdir(f"{self.project}/old/.git"))
+        self.assertEqual(
+            logged, [f"rejected user={self.user} directory=rmtree reason=changed"]
+        )
+        for text in (out, err, *logged):
+            self.assertNotIn(self.root, text)
+            self.assertNotIn(PROJECT, text)
+
+    def test_a_linked_checkout_answers_symlink(self):
+        os.makedirs(self.project)
+        os.symlink(self.outside, self.checkout)
+        info = os.stat(self.outside)
+        code, out, _, _ = self.run_main(
+            "rmtree", self.checkout, identity=(info.st_dev, info.st_ino)
+        )
+        self.assertEqual((code, out), (1, "symlink\n"))
+        self.assertTrue(os.path.isdir(self.outside))
+
+    def test_a_mount_table_that_cannot_be_read_is_an_os_error(self):
+        identity = self.make_checkout()
+        missing = f"{self.world.root}/no-mountinfo"
+        with unittest.mock.patch.object(wrapper, "MOUNTINFO", missing):
+            code, out, err, logged = self.run_main(
+                "rmtree", self.checkout, identity=identity
+            )
+        self.assertEqual((code, out), (wrapper.REJECTED, ""))
+        self.assertEqual(
+            logged, [f"failed user={self.user} directory=rmtree reason=os_error"]
+        )
+        self.assertEqual(fs.read(self.checkout, "README.md"), "hello\n")
+
+    def test_an_unreadable_checkout_is_an_os_error_not_absent(self):
+        identity = self.make_checkout()
+        os.chmod(self.project, 0o000)
+        self.addCleanup(os.chmod, self.project, 0o700)
+        if os.access(self.project, os.X_OK):
+            self.skipTest("permissions are not enforced (running as root?)")
+        code, out, _, logged = self.run_main("rmtree", self.checkout, identity=identity)
+        self.assertEqual((code, out), (wrapper.REJECTED, ""))
+        self.assertEqual(
+            logged, [f"failed user={self.user} directory=rmtree reason=os_error"]
+        )
+        os.chmod(self.project, 0o700)
+        self.assertEqual(fs.read(self.checkout, "README.md"), "hello\n")
 
 
 def git_executable() -> str:

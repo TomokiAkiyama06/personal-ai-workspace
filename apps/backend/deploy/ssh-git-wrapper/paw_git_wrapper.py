@@ -71,7 +71,13 @@ managed checkout's directory (``<root>/<project>/<repository>``) in this
 user's home, so this user makes it (:func:`make_directory`: from the root,
 each level opened with ``O_NOFOLLOW`` and this user's, the last one new) or
 removes it again when it is still empty (:func:`remove_directory`). Nothing
-else: no file, no other depth, nothing hidden, no recursive removal.
+else: no file, no other depth, nothing hidden. Decision 0107 (issue #364) adds
+``paw-dir/v1 rmtree <path> <st_dev> <st_ino>``: the one recursive removal, of
+a managed checkout whose repository was removed from its project
+(:func:`remove_tree`): the same path rule, only the directory whose
+``(st_dev, st_ino)`` is the one the backend recorded, everything inside
+reached from its file descriptor without following a link, stopping at
+another file system or a mount point.
 
 The client's ``-c`` values are checked, then **dropped**: git always gets this
 file's own hardening (:func:`hardening`) and, for ``merge``, this file's own
@@ -1672,7 +1678,13 @@ def _read_small_file(git_dir: str, name: str) -> str:
 
 #: The first word of a directory command (``paw_backend.repositories.ssh``).
 DIRECTORY_TAG = "paw-dir/v1"
-DIRECTORY_OPS = ("mkdir", "rmdir")
+DIRECTORY_OPS = ("mkdir", "rmdir", "rmtree")
+#: ``rmtree``'s identity words: a ``dev_t`` / ``ino_t`` in decimal, canonical.
+_STAT_NUMBER = re.compile(r"0|[1-9][0-9]{0,19}")
+_MAX_STAT_NUMBER = 2**64 - 1
+#: Where this process's mount table is read (``rmtree`` stops at a mount point
+#: even of the same file system, a bind mount, which ``st_dev`` cannot tell).
+MOUNTINFO = "/proc/self/mountinfo"
 #: One name below the root: a project directory or a repository name of the
 #: backend (``paths.project_directory_name``, ``validation.validate_name``).
 #: Never hidden, so never ``.paw-worktrees`` or ``.git``.
@@ -1696,6 +1708,8 @@ class DirectoryCall:
     root: str
     project: str
     name: str
+    #: ``rmtree`` only: the recorded ``(st_dev, st_ino)`` of the checkout.
+    identity: tuple[int, int] | None = None
 
 
 class DirectoryProblem(Exception):
@@ -1711,13 +1725,26 @@ def directory_plan(original: str | None, config: Config) -> DirectoryCall:
 
     ``paw-dir/v1 <mkdir|rmdir> <path>``: exactly three words, and the path
     exactly two levels below the root (either spelling of it, as
-    :meth:`Places.check` accepts), each name a plain directory name."""
+    :meth:`Places.check` accepts), each name a plain directory name.
+    ``paw-dir/v1 rmtree <path> <st_dev> <st_ino>``: the same path and the
+    checkout's recorded identity, two canonical decimal numbers."""
     words = _split(original)
-    if len(words) != 3 or words[0] != DIRECTORY_TAG:
+    if len(words) not in (3, 5) or words[0] != DIRECTORY_TAG:
         raise Rejected("bad_protocol")
-    _, op, path = words
+    op, path = words[1], words[2]
     if op not in DIRECTORY_OPS:
         raise Rejected("bad_arguments")
+    if len(words) != (5 if op == "rmtree" else 3):
+        raise Rejected("bad_protocol")
+    identity = None
+    if op == "rmtree":
+        numbers = words[3:]
+        if not all(_STAT_NUMBER.fullmatch(n) for n in numbers):
+            raise Rejected("bad_arguments")
+        device, inode = (int(n) for n in numbers)
+        if device > _MAX_STAT_NUMBER or inode > _MAX_STAT_NUMBER:
+            raise Rejected("bad_arguments")
+        identity = (device, inode)
     places = Places.of(config)
     if not _canonical(path):
         raise Rejected("bad_path")
@@ -1730,7 +1757,7 @@ def directory_plan(original: str | None, config: Config) -> DirectoryCall:
         raise Rejected("path_outside_root")
     if len(parts) != 2 or not all(_DIRECTORY_NAME.fullmatch(p) for p in parts):
         raise Rejected("bad_path")
-    return DirectoryCall(op, places.root, parts[0], parts[1])
+    return DirectoryCall(op, places.root, parts[0], parts[1], identity)
 
 
 def _owned(fd: int) -> None:
@@ -1949,16 +1976,210 @@ def remove_directory(call: DirectoryCall) -> None:
         os.close(root_fd)
 
 
+_OPEN_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _open_for_removal(name: str, dir_fd: int) -> int | None:
+    """``name`` in ``dir_fd`` for ``rmtree``, like :func:`_open_below`, but
+    ``None`` only when nothing is there: an entry this user cannot open
+    (``EACCES``) is not "absent" (the backend would forget a checkout that is
+    still there), so that error propagates (``os_error``)."""
+    try:
+        info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        raise DirectoryProblem("symlink")
+    if not stat.S_ISDIR(info.st_mode):
+        raise DirectoryProblem("not_a_directory")
+    try:
+        fd = os.open(name, _OPEN_DIRECTORY, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            # Swapped for a link or a file after the ``lstat``: never followed.
+            raise DirectoryProblem("symlink") from None
+        raise
+    try:
+        _owned(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+_MOUNTINFO_ESCAPE = re.compile(r"\\([0-7]{3})")
+
+
+def mount_points(source: str | None = None) -> frozenset[str]:
+    """Every mount point of this process's mount namespace (``OSError`` when
+    the table cannot be read: ``rmtree`` then deletes nothing). The kernel
+    writes a space, tab, newline or backslash in a path as an octal escape."""
+    with open(source or MOUNTINFO, encoding="utf-8", errors="surrogateescape") as table:
+        text = table.read()
+    points = set()
+    for line in text.splitlines():
+        fields = line.split(" ")
+        if len(fields) > 4:
+            points.add(
+                _MOUNTINFO_ESCAPE.sub(lambda m: chr(int(m.group(1), 8)), fields[4])
+            )
+    return frozenset(points)
+
+
+def _remove_contents(top_fd: int, top_path: str, mounts: frozenset[str]) -> str | None:
+    """Delete everything in the directory ``top_fd`` (at ``top_path``).
+
+    Iterative (no recursion limit), every entry reached from its parent's
+    file descriptor: a symbolic link (or any other non-directory) is unlinked
+    itself, never followed; a directory is opened with ``O_NOFOLLOW`` and
+    must be the entry just ``lstat``-ed (``(st_dev, st_ino)``) before
+    anything in it is touched. A directory on another file system
+    (``st_dev``) or listed as a mount point is left as it is. A directory of
+    this user without ``u+rwx`` gets it first (a read-only tree such as a
+    module cache); one of another user is left. Returns ``None`` when
+    everything went, ``mount_point`` when a mount point was left, ``partial``
+    when something else was."""
+    device = os.fstat(top_fd).st_dev
+    uid = os.geteuid()
+    mount_seen = False
+    failed = False
+    # (fd, path, names left, its name in the parent); the top's fd is the
+    # caller's and is never closed here.
+    stack: list[tuple[int, str, list[str], str]] = []
+    try:
+        stack.append((top_fd, top_path, os.listdir(top_fd), ""))
+        while stack:
+            fd, path, names, own_name = stack[-1]
+            if not names:
+                stack.pop()
+                if stack:
+                    os.close(fd)
+                    try:
+                        os.rmdir(own_name, dir_fd=stack[-1][0])
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        failed = True
+                continue
+            name = names.pop()
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                failed = True
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                try:
+                    os.unlink(name, dir_fd=fd)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    failed = True
+                continue
+            child_path = f"{path}/{name}"
+            if info.st_dev != device or child_path in mounts:
+                mount_seen = True
+                continue
+            if info.st_uid != uid:
+                failed = True
+                continue
+            try:
+                child = os.open(name, _OPEN_DIRECTORY, dir_fd=fd)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                failed = True
+                continue
+            try:
+                opened = os.fstat(child)
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    raise OSError(errno.ESTALE, "the entry changed")
+                mode = stat.S_IMODE(opened.st_mode)
+                if mode & stat.S_IRWXU != stat.S_IRWXU:
+                    os.fchmod(child, mode | stat.S_IRWXU)
+                children = os.listdir(child)
+            except OSError:
+                os.close(child)
+                failed = True
+                continue
+            stack.append((child, child_path, children, name))
+    finally:
+        for fd, _, _, _ in stack[1:]:
+            os.close(fd)
+    if mount_seen:
+        return "mount_point"
+    return "partial" if failed else None
+
+
+def remove_tree(call: DirectoryCall, *, mountinfo: str | None = None) -> str:
+    """Delete the managed checkout ``<root>/<project>/<name>`` and everything
+    in it (Decision 0107, 2 A). ``removed``, or ``absent`` when nothing is
+    there (the project directory included); otherwise ``DirectoryProblem``,
+    with nothing deleted unless it says ``partial`` / ``mount_point``:
+
+    * every level opened from the root with ``O_NOFOLLOW``, this user's and
+      not writable by everybody (``symlink`` / ``not_a_directory`` /
+      ``not_owner`` / ``world_writable``);
+    * the checkout's ``(st_dev, st_ino)`` is ``call.identity``, the one the
+      backend recorded when it became ready (``changed``): a directory put in
+      its place is never touched;
+    * the checkout is not a mount point itself (``mount_point``);
+    * its contents go through :func:`_remove_contents`, then the checkout
+      itself (``unlinkat(AT_REMOVEDIR)``); the project directory stays.
+
+    The mount table is read first: when it cannot be, nothing is deleted
+    (``OSError``)."""
+    assert call.identity is not None
+    mounts = mount_points(mountinfo)
+    root_fd = _open_root(call.root)
+    try:
+        project_fd = _open_for_removal(call.project, root_fd)
+        if project_fd is None:
+            return "absent"
+        try:
+            fd = _open_for_removal(call.name, project_fd)
+            if fd is None:
+                return "absent"
+            try:
+                info = os.fstat(fd)
+                if (info.st_dev, info.st_ino) != call.identity:
+                    raise DirectoryProblem("changed")
+                path = f"{call.root}/{call.project}/{call.name}"
+                if info.st_dev != os.fstat(project_fd).st_dev or path in mounts:
+                    raise DirectoryProblem("mount_point")
+                left = _remove_contents(fd, path, mounts)
+            finally:
+                os.close(fd)
+            if left is not None:
+                raise DirectoryProblem(left)
+            try:
+                os.rmdir(call.name, dir_fd=project_fd)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                raise DirectoryProblem("partial") from None
+        finally:
+            os.close(project_fd)
+    finally:
+        os.close(root_fd)
+    return "removed"
+
+
 def _directory_main(original: str, config: Config, log: Callable[[str], None]) -> int:
     """Run a ``paw-dir/v1`` command. stdout is one word (``created`` /
-    ``removed``, or the problem); the log names the operation and the user,
-    never the path."""
+    ``removed`` / ``absent``, or the problem); the log names the operation and
+    the user, never the path."""
     user = config.user
     try:
         call = directory_plan(original, config)
         if call.op == "mkdir":
             make_directory(call)
             answer = "created"
+        elif call.op == "rmtree":
+            answer = remove_tree(call)
         else:
             remove_directory(call)
             answer = "removed"
