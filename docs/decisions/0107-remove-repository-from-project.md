@@ -1,7 +1,8 @@
 # Project から Repository の登録を 1 つだけ外す（登録の行の扱い、作業コピーの削除と Wrapper の新しい操作、使っている Task、過去の記録の表示、権限と Audit、取り消し、GitHub、API・Web・PR の分け方）
 
-- Status: Proposed
-- Date: 2026-12-01
+- Status: Approved
+- Approval: 2026-12-01、Human が作業 Session（Claude Code）内で、判断点 1〜6 を質問の Dialog で推奨どおりに答え（Draft の前）、PR [#365](https://github.com/TomokiAkiyama06/personal-ai-workspace/pull/365) の「Human に確かめてほしいこと」1〜4 を質問の Dialog で答えて承認（1 は「Dialog に持ち主ごとに出すだけ」、2〜4 は推奨どおり: 末尾の「承認時の決定」）
+- Date: 2026-12-01（承認 2026-12-01）
 - Scope: Issue [#364](https://github.com/TomokiAkiyama06/personal-ai-workspace/issues/364)（Human の要望: Project に登録した Repository を 1 つだけ外したい。2026-12-01 の #285 の確認で、試しに登録した `clone-check-285`（`octocat/Hello-World`）を外せなかった）。この Decision は設計だけで、コードは承認の後の下の「PR の分け方」の PR で書く。Human は 2026-12-01 の作業 Session で、主な判断点（下の 1〜6 の推奨 A）に先に答えている。正式な承認は、この PR の Review の後に別に受ける。関係する既存の口:
   - `apps/backend/paw_backend/api/v1/projects.py`: `GET` / `POST /projects/{id}/repositories` だけで、外す Route はない。
   - `repositories/service.py`: `remove_repository` は既にあるが、HTTP に出していない。中身は Repository の行の物理削除で、Remote と全員の Checkout の行が `ON DELETE CASCADE` で消え、File は消さない。権限は `project.repo.add`。ほかに `purge_projects`（Decision 0028・0008 の 2）、`working_set_acl`、`scope_entries`。
@@ -314,3 +315,13 @@ paw-dir/v1 rmtree <path> <st_dev> <st_ino>
 
 承認されたら、Status を Approved とし、承認の内容を Approval の行と末尾の「承認時の決定」に記録する。README の表の行の状態を変え、0017・0097 の行は書き換えない。
 方針を変えるときは、この Decision を書き換えず、新しい Decision から `Supersedes` する。
+
+## 承認時の決定（2026-12-01）
+
+Human は作業 Session（Claude Code）の質問の Dialog で次のとおり答えた。
+
+- 判断点 1〜6: すべて推奨（A）。1 は行を消さずに外した印を付ける、2 は PAW が作った作業コピーだけを消して既存のディレクトリは消さない、3 は使っている Task があれば断る、4 は過去の記録を名前と「外した」の印で残してやり直しは断る、5 は Manager 以上（Owner / Admin を含む）で Audit に記録する、6 は保留期間を持たずにすぐ外し、作業コピーを消すときは名前を打たせる。7（GitHub に触らない）・8（API）・9（Web）・PR の分け方は推奨どおり。
+- 「Human に確かめてほしいこと」の 1: **Dialog に持ち主ごとに出すだけで足りる。** 2 の A のとおり、他の Member の作業コピーも、Push していない Commit や Commit していない変更があっても消す。下見（8）と確認の Dialog（9）は、消える作業コピーを持ち主ごとに出す。2 の C（他の Member の物は残す）と、`unpushed` で残す案は採らない。
+- 2: 断る条件に `paused` を足す（推奨どおり）。
+- 3: Passkey の Step-up は、作業コピーを消すときだけ求める（推奨どおり）。
+- 4: Wrapper の `rmtree` を、識別の一致・Root の 2 段下・`O_NOFOLLOW`・Mount の境目で止まる、の制限つきで足す（推奨どおり）。
