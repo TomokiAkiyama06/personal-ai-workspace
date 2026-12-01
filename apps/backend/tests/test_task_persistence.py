@@ -59,6 +59,8 @@ TASK_TABLES = (
     "task_attempt_repositories",
     "task_attempt_state_archive",
     "task_repository_writes",
+    # The task's model of each CLI kind (revision 0342, issue #341).
+    "task_agent_models",
 )
 
 

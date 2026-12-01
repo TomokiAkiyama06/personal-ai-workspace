@@ -167,6 +167,14 @@ class NodeAssignment:
     agent_choices: Mapping[NodeRole, RoleAssignment] | None = field(
         default=None, repr=False
     )
+    # The task's model of each CLI kind, by the kind's value (``"codex"``,
+    # ``"claude"``; Decision 0103, 1 A and 7 A): chosen when the task was
+    # created and the same for its planner calls, nodes, retries and
+    # escalations. A CLI runtime sends its kind's model and records that name
+    # (the session's ``model``, the placement's); a kind not in it (a task
+    # created before revision ``0342``) uses the runtime's configured model.
+    # Never another model in place of one the gate refuses (Decision 0103, 4 A).
+    agent_models: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

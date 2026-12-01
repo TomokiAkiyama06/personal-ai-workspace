@@ -157,17 +157,28 @@ def configured_models_summary(agents: Mapping[str, CliAgentSetup]) -> tuple[str,
     )
 
 
+def task_model_kinds(setup: CliSetup | None) -> frozenset[ConnectionKind]:
+    """The kinds a new task holds a model of (Decision 0103, 1 A and 9 A):
+    each ``[agents.<name>]`` while ``[cloud]`` is enabled (none otherwise:
+    no CLI sends, so the task keeps no model of one)."""
+    if setup is None or setup.cloud.enabled is not True:
+        return frozenset()
+    return frozenset(configured_models(setup))
+
+
 def build_model_gate(
     setup: CliSetup | None, database: Database | None, *, timeout_seconds: float
 ) -> AgentModelGate:
     """The gate of the configured models and the Admin's policy (none read
-    without a database)."""
+    without a database), with the kinds a task holds a model of."""
     store = (
         AgentModelPolicyStore(database, timeout_seconds=timeout_seconds)
         if database is not None
         else None
     )
-    return AgentModelGate(configured_models(setup), store)
+    return AgentModelGate(
+        configured_models(setup), store, task_kinds=task_model_kinds(setup)
+    )
 
 
 @dataclass(frozen=True, slots=True)

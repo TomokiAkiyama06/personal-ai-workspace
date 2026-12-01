@@ -211,6 +211,41 @@ class TaskRepositoryRow(Base):
     )
 
 
+#: The CLI kinds a task may hold a model of (``connections.ConnectionKind``'s
+#: values; written out: the tasks package does not import the connections
+#: package, and ``tests/test_task_agent_models_migration.py`` compares them).
+TASK_MODEL_KINDS = ("codex", "claude")
+#: A model's shape (``connections.models.MODEL_SQL_PATTERN``, compared alike).
+TASK_MODEL_SQL_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$"
+
+
+class TaskAgentModelRow(Base):
+    """The model a task uses for one CLI kind (revision ``0342``; Decision 0103,
+    1 A and 9 A; issue #341): resolved to a name when the task is created (the
+    one the person chose out of the Admin's allowed models, or the default of
+    that moment) and never changed afterwards (Retry, Restart and a later
+    change of the policy keep it). A kind without a row (a task created before
+    the revision, or a kind the deployment does not enable) runs on the
+    runtime configuration's model, as before. Kept with the task (nothing of a
+    task is deleted). A row per kind, so a later Decision can add the
+    reasoning effort as a column (Decision 0103, 8 A)."""
+
+    __tablename__ = "task_agent_models"
+
+    task_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tasks.id"), primary_key=True)
+    kind: Mapped[str] = mapped_column(Text, primary_key=True)
+    model: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN (" + ", ".join(f"'{kind}'" for kind in TASK_MODEL_KINDS) + ")",
+            name="kind_valid",
+        ),
+        CheckConstraint(f"model ~ '{TASK_MODEL_SQL_PATTERN}'", name="model_shape"),
+    )
+
+
 class TaskAttemptRepositoryRow(Base):
     """Branch / worktree / review / pull request state of one repository in one
     attempt (Decision 0030, section 2).

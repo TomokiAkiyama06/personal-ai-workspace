@@ -548,6 +548,16 @@ def create_app(
         if database.configured
         else None
     )
+    # The models a new task may choose and keeps (Decision 0103, 1 A and 4 A,
+    # 1; ``POST /projects/{id}/tasks``, ``GET /projects/{id}/task-models``):
+    # the same gate as the runtimes', on the Admin's policy in the database.
+    app.state.task_models = (
+        build_model_gate(
+            cli, database, timeout_seconds=settings.database_timeout_seconds
+        )
+        if database.configured
+        else None
+    )
     # Whether a handle can be checked against the secret store (issue #277:
     # without one, ``/admin/connections`` attaches and replaces nothing).
     app.state.secret_store_configured = secret_store is not None

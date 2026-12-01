@@ -14,6 +14,8 @@ from paw_backend.agent_models.service import (
     AgentModelPermissionDeniedError,
     AgentModelService,
     KindModels,
+    ModelNotAllowedError,
+    TaskModelChoices,
 )
 from paw_backend.agent_models.store import AgentModelPolicyStore, PolicyChange
 from paw_backend.agent_models.verified import (
@@ -35,8 +37,10 @@ __all__ = [
     "InvalidModelPolicyError",
     "KindModels",
     "KindPolicy",
+    "ModelNotAllowedError",
     "ModelNotVerifiedError",
     "PolicyChange",
+    "TaskModelChoices",
     "check_policy",
     "is_verified",
     "verified_models",
