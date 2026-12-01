@@ -107,6 +107,8 @@ class ClaudeCase(unittest.IsolatedAsyncioTestCase):
         self.pairs = None
         self.models = None
         self.model = "claude-sonnet-5"
+        # Decision 0103, 1 A: the task's models (``NodeAssignment.agent_models``).
+        self.agent_models = {}
         # The adapter's ``drain_seconds`` (#304; ``None``: its default). A
         # scenario whose ``submit`` no model call showed (no ``tool_use``)
         # is read on this long after it.
@@ -167,6 +169,7 @@ class ClaudeCase(unittest.IsolatedAsyncioTestCase):
             roots={},
             placement=self.placement,
             connections=self.connections,
+            agent_models=self.agent_models,
         )
         run = runtime.run_as_fallback if fallback else runtime.run_node
         outcome = await asyncio.wait_for(run(assignment), 60)

@@ -416,7 +416,9 @@ class ClaudeCliRuntime:
     (``None``: every session is refused). ``models``: the gate of the CLI
     agents' models (Decision 0103, 4 A, 2: ``AgentModelGate``): a model it
     does not allow is ``model_not_allowed`` before anything is set up or sent
-    (``None``: no such check, as before it)."""
+    (``None``: no such check, as before it). ``model``: the runtime
+    configuration's; an attempt sends the task's model of the kind instead
+    (``NodeAssignment.agent_models``, Decision 0103, 1 A) when it holds one."""
 
     def __init__(
         self,
@@ -474,8 +476,11 @@ class ClaudeCliRuntime:
         # run and the queue lease); a call without either is refused there.
         # Its tools are the planner's: the read-only ``bash`` and
         # ``submit_plan`` (``NodeToolkit``), which the bridge hands back here.
+        # Decision 0103, 1 A and 7 A: the task's model of this kind (the
+        # configured one for a task that holds none), sent and recorded as is.
+        model = assignment.agent_models.get(ConnectionKind.CLAUDE.value, self._model)
         if self._models is not None and (
-            await self._models.allows(ConnectionKind.CLAUDE, self._model) is not True
+            await self._models.allows(ConnectionKind.CLAUDE, model) is not True
         ):
             # Decision 0103, 4 A, 2: before the gate and the placement's
             # record; never another model in its place.
@@ -499,7 +504,7 @@ class ClaudeCliRuntime:
                     spec, bridge, paw_tool_names(tools), system
                 )
                 request = SessionRequest(
-                    self._model,
+                    model,
                     _PURPOSES[assignment.role],
                     task,
                     self._timeout,
@@ -511,7 +516,7 @@ class ClaudeCliRuntime:
                         kind=ConnectionKind.CLAUDE,
                         request=request,
                         agent=AGENT,
-                        model=self._model,
+                        model=model,
                     )
                 except RuntimeFailure as refused:
                     return ErrorClassifier.outcome(refused.failure, fallback=fallback)

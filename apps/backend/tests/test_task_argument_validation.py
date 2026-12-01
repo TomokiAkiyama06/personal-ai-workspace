@@ -591,6 +591,28 @@ CASES = [
         "read_only",
         [None, 0, 1, "true", b"true", CANARY, object(), [True], {"a": 1}],
     ),
+    # The task's models (issue #341, Decision 0103, 1 A): a mapping of a CLI
+    # kind's value to a model of the stored shape.
+    case(
+        "create_task",
+        "agent_models",
+        [
+            0,
+            "codex",
+            b"codex",
+            CANARY,
+            object(),
+            ["codex"],
+            {"gemini": "g-1"},
+            {CANARY: "g-1"},
+            {"codex": ""},
+            {"codex": "a model"},
+            {"codex": CANARY + "!"},
+            {"codex": 5},
+            {"codex": None},
+            {1: "gpt-6-sol"},
+        ],
+    ),
     # -- execute
     case("execute (wait)", "task_id", not_a_uuid()),
     case("execute (wait)", "command", not_an_enum(TaskCommand)),

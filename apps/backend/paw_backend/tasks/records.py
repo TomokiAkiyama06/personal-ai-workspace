@@ -5,9 +5,11 @@ be handed to the API layer (or serialised) without exposing ORM rows.
 """
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any
 
 from paw_backend.tasks.domain import (
@@ -291,6 +293,12 @@ class TaskSnapshot:
     working_set: tuple[WorkingSetRepository, ...] = field(default=())
     # A read-only task (issue #279, Decision 0094, 1 A; ``tasks.read_only``).
     read_only: bool = False
+    # The task's model of each CLI kind, by the kind's value (``"codex"``,
+    # ``"claude"``; revision ``0342``, Decision 0103, 1 A): fixed at creation.
+    # A kind not in it runs on the runtime configuration's model.
+    agent_models: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
     def repository(self, repository_id: uuid.UUID) -> WorkingSetRepository | None:
         """The Working Set's entry for ``repository_id`` (``None``: not in it)."""

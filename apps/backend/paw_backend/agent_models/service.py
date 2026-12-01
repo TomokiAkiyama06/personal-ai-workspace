@@ -26,6 +26,23 @@ anything is sent (Decision 0103, 4 A, 2 and 3; 5 A):
   2: the backend still starts; that kind's stages and probes send nothing,
   and the start-up line says ``model: unverified``).
 
+It is also what the creation of a task asks (Decision 0103, 1 A and 4 A, 1):
+
+* :meth:`AgentModelGate.task_choices`: per kind the deployment enables (an
+  ``[agents.<kind>]`` with the cloud enabled), the models a task may choose
+  (verified and allowed now) and the default;
+* :meth:`AgentModelGate.resolve_task_models`: the task's model of each
+  enabled kind, the one chosen or else the default of the moment, resolved
+  to a name; a chosen model that is not allowed now, or one of a kind the
+  deployment does not enable, is :class:`ModelNotAllowedError` (the API's 422
+  ``model_not_allowed``: no task is created). A kind whose default is not a
+  verified model keeps that default's name all the same (Codex review of
+  #366): its stages then send nothing (``model_not_allowed``), and never the
+  runtime configuration's model in its place (a task without a model of a
+  kind is one created before revision ``0342``). A kind without any default
+  (rows the service never writes), or whose default has a shape a task
+  cannot keep, is :class:`ModelNotAllowedError`.
+
 The policy is read from the database on every call (no cache: a change is
 seen by the next session and the next probe without a restart).
 """
@@ -47,6 +64,38 @@ from paw_backend.agent_models.verified import verified_models
 from paw_backend.authz import Authorizer, Capability, Principal, Resource
 from paw_backend.authz.policy import Reason
 from paw_backend.connections.domain import ConnectionKind
+from paw_backend.connections.errors import InvalidConnectionInputError
+from paw_backend.connections.validation import validate_model
+
+
+def _storable(model: str) -> bool:
+    """A name a task can keep (the shape of ``connection_usage.model``; a
+    runtime configuration's model may be of a wider one)."""
+    try:
+        validate_model("model", model)
+    except InvalidConnectionInputError:
+        return False
+    return True
+
+
+class ModelNotAllowedError(Exception):
+    """A task's chosen model is not one it may use now (Decision 0103, 4 A,
+    1). No value is in the message."""
+
+    def __init__(self) -> None:
+        super().__init__("model not allowed")
+
+
+@dataclass(frozen=True, slots=True)
+class TaskModelChoices:
+    """What the creation of a task may choose for one kind: the allowed,
+    verified models (with the Admin's descriptions; in the policy's order) and
+    the default (``None``: none is verified: the kind's stages send nothing
+    unless a model is chosen)."""
+
+    kind: ConnectionKind
+    models: tuple[AllowedModel, ...]
+    default: str | None
 
 
 class AgentModelPermissionDeniedError(Exception):
@@ -168,9 +217,17 @@ class AgentModelGate:
         self,
         configured: Mapping[ConnectionKind, str] | None = None,
         store: AgentModelPolicyStore | None = None,
+        *,
+        task_kinds: frozenset[ConnectionKind] | None = None,
     ) -> None:
+        """``task_kinds``: the kinds a task holds a model of (the deployment
+        enables them; ``None``: every configured kind)."""
         self._configured = _configured(configured)
         self._store = store
+        kinds = frozenset(self._configured) if task_kinds is None else task_kinds
+        if not isinstance(kinds, frozenset) or not kinds <= set(self._configured):
+            raise TypeError("task_kinds must be configured kinds")
+        self._task_kinds = tuple(kind for kind in ConnectionKind if kind in kinds)
 
     def __repr__(self) -> str:
         return "AgentModelGate()"
@@ -183,21 +240,90 @@ class AgentModelGate:
             return None
         return (await self._store.read()).get(kind)
 
+    def _allowed(
+        self, kind: ConnectionKind, model: object, policy: KindPolicy | None
+    ) -> bool:
+        if type(model) is not str or model not in verified_models(kind):
+            return False
+        if policy is None:
+            return model == self._configured.get(kind)
+        return policy.allows(model)
+
+    def _default(self, kind: ConnectionKind, policy: KindPolicy | None) -> str | None:
+        model = self._configured.get(kind) if policy is None else policy.default_model
+        return model if model in verified_models(kind) else None
+
     async def allows(self, kind: ConnectionKind, model: object) -> bool:
         """May ``model`` be sent on ``kind`` now (see the module)? A policy
         that cannot be read raises (the caller fails closed)."""
         if type(model) is not str or model not in verified_models(kind):
             return False
-        policy = await self.policy(kind)
-        if policy is None:
-            return model == self._configured.get(kind)
-        return policy.allows(model)
+        return self._allowed(kind, model, await self.policy(kind))
 
     async def default_model(self, kind: ConnectionKind) -> str | None:
         """The model a health probe checks, or ``None`` (nothing is sent)."""
-        policy = await self.policy(kind)
-        model = self._configured.get(kind) if policy is None else policy.default_model
-        return model if model in verified_models(kind) else None
+        return self._default(kind, await self.policy(kind))
+
+    @property
+    def task_kinds(self) -> tuple[ConnectionKind, ...]:
+        """The kinds a task holds a model of, in the canonical order."""
+        return self._task_kinds
+
+    async def _policies(self) -> Mapping[ConnectionKind, KindPolicy]:
+        if self._store is None or not self._task_kinds:
+            return {}
+        return await self._store.read()
+
+    async def task_choices(self) -> list[TaskModelChoices]:
+        """What a task may choose per enabled kind (see the module), from one
+        read of the policy. A policy that cannot be read raises."""
+        policies = await self._policies()
+        choices = []
+        for kind in self._task_kinds:
+            policy = policies.get(kind)
+            entries = (
+                (AllowedModel(self._configured[kind], True),)
+                if policy is None
+                else policy.models
+            )
+            choices.append(
+                TaskModelChoices(
+                    kind,
+                    tuple(e for e in entries if self._allowed(kind, e.model, policy)),
+                    self._default(kind, policy),
+                )
+            )
+        return choices
+
+    async def resolve_task_models(
+        self, chosen: Mapping[ConnectionKind, object]
+    ) -> dict[ConnectionKind, str]:
+        """The models a new task keeps, by kind (see the module), from one
+        read of the policy: never another model in place of a chosen one.
+        ``ModelNotAllowedError``; a policy that cannot be read raises."""
+        if not isinstance(chosen, Mapping) or not all(
+            type(kind) is ConnectionKind for kind in chosen
+        ):
+            raise TypeError("chosen must map a ConnectionKind to a model")
+        if not set(chosen) <= set(self._task_kinds):
+            raise ModelNotAllowedError()
+        policies = await self._policies()
+        resolved: dict[ConnectionKind, str] = {}
+        for kind in self._task_kinds:
+            policy = policies.get(kind)
+            if kind in chosen:
+                model = chosen[kind]
+                if not self._allowed(kind, model, policy):
+                    raise ModelNotAllowedError()
+                assert type(model) is str
+                resolved[kind] = model
+                continue
+            # The default as named, verified or not (see the module).
+            default = self._configured[kind] if policy is None else policy.default_model
+            if default is None or not _storable(default):
+                raise ModelNotAllowedError()
+            resolved[kind] = default
+        return resolved
 
 
 __all__ = [
@@ -205,4 +331,6 @@ __all__ = [
     "AgentModelPermissionDeniedError",
     "AgentModelService",
     "KindModels",
+    "ModelNotAllowedError",
+    "TaskModelChoices",
 ]

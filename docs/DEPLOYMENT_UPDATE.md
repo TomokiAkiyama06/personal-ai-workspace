@@ -391,7 +391,12 @@ Order (root, the human; the agent never does this):
    release, an Admin may allow other verified models and change the default without a
    restart (`GET` / `PUT /api/v1/admin/agent-models`, Passkey Step-up; a new default
    probes the connection once, trigger `policy`). While no policy is stored, `model` of
-   `runtime.toml` is the only allowed model, as before.
+   `runtime.toml` is the only allowed model, as before. Since revision `0342` a new task
+   keeps its model of each enabled kind (chosen in `POST /api/v1/projects/{id}/tasks`'s
+   `agent_models` out of `GET /api/v1/task-models`, else the default of that moment) for
+   all its nodes; a task created before it runs on `runtime.toml`'s model. A model the
+   policy no longer allows makes that task's CLI stages fail with `model_not_allowed`
+   (never another model in its place).
 6. With the human's go-ahead, `PAW_ORCHESTRATOR_WORKERS=1` and one small writing task:
    `agent_plan_calls` shows `cloud` / `claude`, the attempts' placements, the
    `orchestrator.cloud_send` rows of `audit_events` and `connection_usage`.

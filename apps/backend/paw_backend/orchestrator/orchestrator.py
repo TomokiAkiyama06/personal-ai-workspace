@@ -1949,6 +1949,9 @@ class Orchestrator:
                 placement=self._placement(run, spec, fence),
                 connections=self._node_connections(run, spec, worktrees, fence),
                 read_only_task=run.task.read_only,
+                # Decision 0103, 1 A: the task's models, read only (a runtime
+                # cannot change the model of a later attempt).
+                agent_models=MappingProxyType(dict(run.task.agent_models)),
                 agent_choices=(
                     MappingProxyType(
                         {role: self._config.allowed_agents(role) for role in NodeRole}
