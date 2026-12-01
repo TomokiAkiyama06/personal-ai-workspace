@@ -4797,11 +4797,11 @@ Project の **Repository** は論理的な共有の記録で、User や Agent �
 
 | Table | 内容 |
 | --- | --- |
-| `repositories` | Repository 1 件。`project_id`（→ `projects`）、`name`（安全な名前、100 文字まで。**Project の中で大文字小文字を区別せず一意**）、`default_branch`、`source`（`github_clone` / `existing_path` / `new_local` / `new_github`）、`acl_allowed`（`NULL` は `inherit`。それ以外は `read` / `write` / `agent` の部分集合で、Project の Role を**狭める**だけ）、`created_by`、時刻。`(id, project_id)` は一意（子の Table が組で参照する） |
+| `repositories` | Repository 1 件。`project_id`（→ `projects`）、`name`（安全な名前、100 文字まで。**Project の中で大文字小文字を区別せず一意**）、`default_branch`、`source`（`github_clone` / `existing_path` / `new_local` / `new_github`）、`acl_allowed`（`NULL` は `inherit`。それ以外は `read` / `write` / `agent` の部分集合で、Project の Role を**狭める**だけ）、`created_by`、時刻。`(id, project_id)` は一意（子の Table が組で参照する）。`removed_at` / `removed_by`（Migration `0364`、[Decision 0107](../../docs/decisions/0107-remove-repository-from-project.md)）: Project から外した時刻と人。外しても行は残し（過去の Task・PR・Memory・Audit が名前を引く）、名前の一意は**今登録している物の中だけ**（`WHERE removed_at IS NULL` の部分 Index）。`removed_by` は `removed_at` があるときだけ |
 | `repository_remotes` | Repository を表す `https` の URL（Tool Broker の URL と Repository の対応、Decision 0006 の 8(d) が求める登録）。`(repository_id, url)` が主キー、**`(project_id, url)` は一意**（1 つの URL は Project の 1 つの Repository を表す）。URL は `tools.scope.normalise_remote` の正規形 |
-| `repository_checkouts` | User の Checkout。`(repository_id, user_id)` は一意（**User ごとに 1 つ**）、`path` は一意（**Directory は 1 つの Checkout に属す**）。`state` は `pending`（作成中の予約）か `ready`。`ready` のときだけ、その Directory の識別 `root_device` / `root_inode`（`st_dev`、`st_ino`。64 bit 符号なしを厳密に持てる `NUMERIC`）を持つ（DB の CHECK 制約。Scope を作るとき、置き換えられた Directory を見分けるため）。`user_id` は `users` を `RESTRICT` で参照する |
+| `repository_checkouts` | User の Checkout。`(repository_id, user_id)` は一意（**User ごとに 1 つ**）、`path` は一意（**Directory は 1 つの Checkout に属す**）。`state` は `pending`（作成中の予約）か `ready`。`ready` のときだけ、その Directory の識別 `root_device` / `root_inode`（`st_dev`、`st_ino`。64 bit 符号なしを厳密に持てる `NUMERIC`）を持つ（DB の CHECK 制約。Scope を作るとき、置き換えられた Directory を見分けるため）。`user_id` は `users` を `RESTRICT` で参照する。`managed`（Migration `0364`）: PAW が作った Directory（Clone・新規）。`register_existing` の行だけ `false`。Repository を外すと `managed` の Directory だけを消す（Decision 0107 の 2）。既存の行は、`existing_path` の Repository の登録者の行と、登録者が消えた `existing_path` の Repository の全行を `false`、ほかを `true` にした |
 
-- 子の Table は `(repository_id, project_id)` の組で `repositories` を参照するため、Project が食い違う行は作れません（DB の制約）。Repository の削除で Remote と Checkout の行も消えます（`CASCADE`）。**File と GitHub の Repository は消えません。**
+- 子の Table は `(repository_id, project_id)` の組で `repositories` を参照するため、Project が食い違う行は作れません（DB の制約）。Repository の行の削除（削除した Project の `purge_projects`）で Remote と Checkout の行も消えます（`CASCADE`）。**File と GitHub の Repository は消えません。**
 - Migration `0027` の `down_revision` は `0030` です（鎖は `0001 → 0025 → 0032 → 0040 → 0021 → 0033 → 0031 → 0050 → 0046 → 0052 → 0026 → 0087 → 0022 → 0083 → 0043 → 0030 → 0027`）。`0021`（`users`）と `0026`（`projects`）より後に置く必要があります（並べ直しでも保つこと）。`projects` と `users` への外部キーは、`0026` と同じ理由（`test_task_persistence.OfflineMigrationTest` が鎖全体の SQL の `FOREIGN KEY(project_id)` の有無を見る）で、`ALTER TABLE ... ADD CONSTRAINT` の手書きの文にしています。
 - 入れ子の Repository の Table はありません。Checkout の Root が**今指している Directory**から都度求めます（下の「Tool Broker との継ぎ目」）。
 - 許す値と長さは DB の CHECK 制約にも書かれています。`tests/test_repositories_schema.py` が、Model・Migration・実際の DB の一致と、各制約を破ったときの動作を検証します。
@@ -4856,7 +4856,8 @@ Backend が作る Checkout は、`workspaces` と Project の Directory（0700�
 
 | 操作 | Capability | 備考 |
 | --- | --- | --- |
-| `clone_from_github`、`register_existing`、`create_local`、`create_github`、`remove_repository`、`add_remote`、`remove_remote` | `project.repo.add` | Manager だけ。Project は Active。Audit `REQUIRED`。Audit の `resource_id` は Repository の ID |
+| `clone_from_github`、`register_existing`、`create_local`、`create_github`、`add_remote`、`remove_remote` | `project.repo.add` | Manager だけ。Project は Active。Audit `REQUIRED`。Audit の `resource_id` は Repository の ID |
+| `removal_preview`、`remove_repository` | `project.repo.remove` | Manager と、System Role の Owner / Admin（Member でなくても）。Agent には渡さない。Project は Active。Audit `REQUIRED`（`resource_id` は Repository の ID）。作業コピーを消すときは名前の入力と Passkey の Step-up（下の「Repository を外す」） |
 | `set_acl` | `project.settings.manage` | Manager だけ。Active。Audit `REQUIRED` |
 | `create_checkout` | `project.read`（Repository の ACL の `read`）と `workspace.use`（自分の Checkout） | Viewer も可。Active。`workspace.use` の Decision が `REQUIRED` の記録（`resource_kind=checkout`） |
 | `remove_checkout` | `workspace.use` | 本人だけ。**File は消さない**。Project の状態を問わない |
@@ -4864,9 +4865,19 @@ Backend が作る Checkout は、`workspaces` と Project の Directory（0700�
 | `list_my_checkouts` | なし（自分の行だけ） | Audit なし |
 | `scope_entries`、`purge_projects` | なし（Backend 内部） | 下記 |
 
-- 新しい Capability は足していません。呼び出し側が渡す `Principal` の Project の Role は**無視**し、同じ Transaction で `project_members` から読みます。Owner / Admin も Member でなければ登録できません。
+- PAW-027 は新しい Capability を足していません（`project.repo.remove` は Issue #364 の Decision 0107）。呼び出し側が渡す `Principal` の Project の Role は**無視**し、同じ Transaction で `project_members` から読みます。Owner / Admin も Member でなければ登録できません。
 - **存在を明かしません。** Member でない User には、存在しない Project と同じ `ProjectUnavailableError`。ACL が `read` を許さない Repository は `RepositoryNotFoundError`。Audit を書けなければ許可は拒否になります（`Reason.AUDIT_UNAVAILABLE`）。Audit は Decision の記録で、結果の記録ではありません（失敗しても Event は残る）。
 - `register_existing` は、認可の前に Path と git の検証をします（自分の Directory を自分の Linux User として読むだけで、Project の情報は出ません）。
+
+### Repository を外す（Issue #364、Decision 0107）
+
+`remove_repository(actor, project_id, repository_id, confirm_name=..., step_up=...)` は、Repository を 1 つ Project から外します。HTTP の Route（下見の `GET .../removal` と実行の `POST .../remove`）と Web は後の PR です。
+
+1. 1 つ目の Transaction（Project の行、Repository の行の順に `FOR UPDATE`）。終わっていない Task（`queued`・`running`・`waiting`・`paused`・`evaluating`）の**今の** Working Set にある、または書き込みの予約が生きていれば `RepositoryInUseError`（Task 最大 20 件と全体の件数。何も変えない）。作業コピーを消すとき（`managed` で `ready` の Checkout があるとき）は、`confirm_name` が名前と完全に一致すること（`RemovalConfirmationError`）と、`step_up`（Session の Passkey の Step-up を確かめる関数。なければ `RemovalStepUpRequiredError`）。そのうえで行に `removed_at` / `removed_by` を付け、Remote の行を消し（同じ URL をまた登録できる）、消さない Checkout（既存のディレクトリの登録と、Clone 中の予約）の行を消す。予約の Clone は `CheckoutGoneError` で終わり、Directory を残す。
+2. Transaction の外で、`managed` の `ready` の Checkout ごとに、その持ち主として `CheckoutDirectories.remove_tree` で消す（記録した `(st_dev, st_ino)` と一致するときだけ）。`remove_tree` は Wrapper の `paw-dir/v1 rmtree` と一緒に次の PR で入る。今の 2 つの実装は持たないため、結果は `failed`（`unsupported`）で、何も消さず行を残す。
+3. 2 つ目の Transaction で、消せた（`removed`・`absent`）Checkout の行を消す。消せなかった行は残り、同じ呼び出しの繰り返しが残りだけをやり直す。
+
+外した Repository は、今の登録として読むすべて（一覧・個別・上限の数・Checkout の作成・Remote・ACL・`scope_entries`・`working_set_acl`・Preference の書き込み先・Backup）から外れ、過去の記録（Task の詳細と結果、PR）は外した行をそのまま読みます（`task_views.repositories` は `removed` を返す）。Task の側は、外した Repository で Task を作らず、Working Set に足さず、それを今の Working Set に持つ Task の `start`・`resume`・`unblock`・`retry`・`restart` を `RepositoryRemovedError`（409 `repository_removed`）で断ります（Repository の行を `FOR SHARE` で読む）。GitHub には何もしません。
 
 ### Tool Broker との継ぎ目
 

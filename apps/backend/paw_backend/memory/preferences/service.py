@@ -387,7 +387,7 @@ class PreferenceConfirmationService(MemoryVersioningService):
         capability on the repository with its stored ACL (Decision 0081 point 7: an
         override that removes ``read`` refuses it). A project or repository the
         person is not a member of is ``not_project_member``, whether it exists or
-        not.
+        not; so is a repository removed from its project (Decision 0107).
         """
         if target is TargetScope.USER:
             await self._authorize_own(actor, Capability.MEMORY_USE)
@@ -401,7 +401,12 @@ class PreferenceConfirmationService(MemoryVersioningService):
             row = (
                 await session.execute(
                     select(_REPOSITORIES.c.project_id, _REPOSITORIES.c.acl_allowed)
-                    .where(_REPOSITORIES.c.id == repo_id)
+                    .where(
+                        _REPOSITORIES.c.id == repo_id,
+                        # A repository removed from its project takes no new
+                        # memory (Decision 0107, 1 A).
+                        _REPOSITORIES.c.removed_at.is_(None),
+                    )
                     .with_for_update(read=True)
                 )
             ).first()

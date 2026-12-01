@@ -37,8 +37,11 @@ from paw_backend.repositories.errors import (
     RemoteError,
     RemoteNotFoundError,
     RemoteProblem,
+    RemovalConfirmationError,
+    RemovalStepUpRequiredError,
     RepositoryBusyError,
     RepositoryError,
+    RepositoryInUseError,
     RepositoryLimitError,
     RepositoryNameTakenError,
     RepositoryNotFoundError,
@@ -70,13 +73,19 @@ from paw_backend.repositories.github_connection import (
 from paw_backend.repositories.paths import LinuxAccount
 from paw_backend.repositories.policy import RepositoryPolicy
 from paw_backend.repositories.records import (
+    BlockingTask,
     Checkout,
     CheckoutState,
     Registered,
     Remote,
+    RemovalPreview,
     Repository,
     RepositoryDetail,
+    RepositoryRemoval,
     RepositorySource,
+    WorkingCopy,
+    WorkingCopyFailure,
+    WorkingCopyOutcome,
 )
 from paw_backend.repositories.service import RepositoryService
 from paw_backend.repositories.ssh import (
@@ -88,6 +97,7 @@ from paw_backend.repositories.ssh import (
 
 __all__ = [
     "AccountDirectory",
+    "BlockingTask",
     "Checkout",
     "CheckoutChangedError",
     "CheckoutExistsError",
@@ -127,16 +137,21 @@ __all__ = [
     "RemoteError",
     "RemoteNotFoundError",
     "RemoteProblem",
+    "RemovalConfirmationError",
+    "RemovalPreview",
+    "RemovalStepUpRequiredError",
     "Repository",
     "RepositoryBusyError",
     "RepositoryDetail",
     "RepositoryError",
+    "RepositoryInUseError",
     "RepositoryFacts",
     "RepositoryLimitError",
     "RepositoryNameTakenError",
     "RepositoryNotFoundError",
     "RepositoryPermissionDeniedError",
     "RepositoryPolicy",
+    "RepositoryRemoval",
     "RepositoryService",
     "RepositorySource",
     "SshGitRunner",
@@ -147,5 +162,8 @@ __all__ = [
     "TemplateSshKeyDirectory",
     "TooManyCheckoutsError",
     "UnavailableGitHubGateway",
+    "WorkingCopy",
+    "WorkingCopyFailure",
+    "WorkingCopyOutcome",
     "parse_github_source",
 ]

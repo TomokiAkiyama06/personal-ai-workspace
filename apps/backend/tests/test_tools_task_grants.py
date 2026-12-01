@@ -261,6 +261,7 @@ class GrantableTest(unittest.TestCase):
             Capability.PROJECT_SETTINGS_MANAGE,
             Capability.PROJECT_AGENT_POLICY_MANAGE,
             Capability.PROJECT_REPO_ADD,
+            Capability.PROJECT_REPO_REMOVE,
             Capability.ADMIN_PERMISSIONS_MANAGE,
             Capability.OWNER_ADMINS_MANAGE,
         ):

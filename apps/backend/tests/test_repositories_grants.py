@@ -38,6 +38,7 @@ from . import (
     test_repositories_service_checkout,
     test_repositories_service_manage,
     test_repositories_service_register,
+    test_repositories_service_remove,
     test_repositories_unregister_race,
 )
 from .repositories_support import PostgresRepositoryTestCase
@@ -50,11 +51,12 @@ OTHER_ROLE = f"paw_repos_other_{_RUN}"
 ROLE_PASSWORD = "dummy-test-password-repositories"
 
 # table -> (table-level privileges, columns the application may UPDATE). The exact
-# copy of the choices (and their reasons) in migration 0027.
+# copy of the choices (and their reasons) in migration 0027, and 0364 (who removed
+# a repository, when: Decision 0107).
 EXPECTED = {
     "repositories": (
         {"SELECT", "INSERT", "DELETE"},
-        {"default_branch", "acl_allowed", "updated_at"},
+        {"default_branch", "acl_allowed", "updated_at", "removed_at", "removed_by"},
     ),
     "repository_remotes": ({"SELECT", "INSERT", "DELETE"}, set()),
     "repository_checkouts": (
@@ -159,6 +161,7 @@ for _module in (
     test_repositories_service_register,
     test_repositories_service_checkout,
     test_repositories_service_manage,
+    test_repositories_service_remove,
     test_repositories_concurrency,
     test_repositories_completion_state,
     test_repositories_gateway_result,

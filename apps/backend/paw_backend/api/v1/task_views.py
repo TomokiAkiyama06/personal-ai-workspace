@@ -80,6 +80,8 @@ class RepositoryInfo:
     name: str
     default_branch: str
     acl: RepoAcl
+    # Removed from its project (Decision 0107): the history still shows it.
+    removed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,7 +197,9 @@ async def project_info(
 async def repositories(
     session: AsyncSession, ids: Collection[uuid.UUID]
 ) -> dict[uuid.UUID, RepositoryInfo]:
-    """The registered repositories among ``ids`` (a purged one is not)."""
+    """The repositories among ``ids``: the registered ones and those removed from
+    their project (Decision 0107, 4 A: the history keeps showing them, and the
+    ACL they had still decides who reads it); a purged one is not."""
     if not ids:
         return {}
     rows = await session.execute(
@@ -205,11 +209,17 @@ async def repositories(
             RepositoryRow.name,
             RepositoryRow.default_branch,
             RepositoryRow.acl_allowed,
+            RepositoryRow.removed_at,
         ).where(RepositoryRow.id.in_(list(ids)))
     )
     return {
         row.id: RepositoryInfo(
-            row.id, row.project_id, row.name, row.default_branch, _acl(row)
+            row.id,
+            row.project_id,
+            row.name,
+            row.default_branch,
+            _acl(row),
+            removed=row.removed_at is not None,
         )
         for row in rows
     }

@@ -148,6 +148,8 @@ _ADMIN_ONLY = frozenset(
         C.PROJECT_LIFECYCLE_MANAGE,
         # Release a crashed process's repository write (Decision 0049).
         C.PROJECT_TASK_WRITE_RESERVATION_RELEASE,
+        # Remove a repository from a project (issue #364, Decision 0107, 5 A).
+        C.PROJECT_REPO_REMOVE,
         # Kaggle / Full GPU Mode (issue #33, Decision 0055).
         C.ADMIN_COMPUTE_FULL_GPU,
         # The System Health detail (issue #52, Decision 0059).
@@ -192,6 +194,8 @@ _MANAGER_ONLY = frozenset(
         # Release a crashed process's repository write (issue #129, Decision 0049
         # Approved): who manages the project, not every Contributor.
         C.PROJECT_TASK_WRITE_RESERVATION_RELEASE,
+        # Remove a repository (issue #364, Decision 0107, 5 A): the Manager.
+        C.PROJECT_REPO_REMOVE,
     }
 )
 del C

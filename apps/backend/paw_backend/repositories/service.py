@@ -39,9 +39,11 @@ caller passes are **ignored**: the role of the actor in the project is read from
 Authorization and audit (Decision 0004 and Decision 0017, both Approved):
 
 * ``clone_from_github``, ``register_existing``, ``create_local``,
-  ``create_github``, ``remove_repository``, ``add_remote``, ``remove_remote``:
+  ``create_github``, ``add_remote``, ``remove_remote``:
   ``project.repo.add`` (a Manager; audit ``REQUIRED``, so an allowed action is
   refused when the audit write fails);
+* ``removal_preview``, ``remove_repository``: ``project.repo.remove`` (a
+  Manager, and the Owner / Admin; audit ``REQUIRED``; Decision 0107, 5 A);
 * ``set_acl``: ``project.settings.manage`` (a Manager; audit ``REQUIRED``);
 * ``create_checkout``: ``project.read`` on the **repository** (its ACL override can
   hide it) and ``workspace.use`` on the actor's own checkout (audit ``REQUIRED``);
@@ -83,7 +85,8 @@ the name and the path first (committed), git runs, and a second transaction mark
 and the directory the call created, but **only while its own pending row still
 exists** (``_abandon``): when ``remove_checkout`` / ``remove_repository`` unregistered
 it meanwhile, the call ends with ``CheckoutGoneError`` and never deletes the directory
-(unregistering promises not to touch files, and the user may have added work since).
+(unregistering promises not to touch files, and the user may have added work since;
+``remove_repository`` deletes only ``ready`` directories, whose identity it checks).
 A pending row whose process died is *stale* after twice the clone
 timeout; the next ``create_checkout`` of the same user replaces it (a directory the
 dead attempt left is never deleted: the owner removes it).
@@ -95,8 +98,15 @@ word: names are unique per project without case, a URL belongs to one repository
 project, a user has one checkout per repository and a directory belongs to one
 checkout.
 
-Deletion never touches files or GitHub (``REQUIREMENTS.md``): ``remove_repository``,
-``remove_checkout`` and ``purge_projects`` remove registrations only.
+Unregistering never touches files or GitHub (``REQUIREMENTS.md``):
+``remove_checkout`` and ``purge_projects`` remove registrations only. Removing a
+repository from its project (``remove_repository``, Decision 0107) keeps the
+repository's row (marked removed: the history names it) and deletes, as each
+owner, the directories PAW made of it (``managed`` checkouts), never an existing
+directory a user registered and never anything on GitHub. A removed repository is
+left out of every read of the project's repositories (listing, reading, the
+limit, checkouts, remotes, the ACL, ``scope_entries``, ``working_set_acl``); the
+history (tasks, pull requests, memories, the audit) reads its row as before.
 
 Errors and logging: every error is a :class:`RepositoryError` with a fixed message
 that contains no caller content, no path and nothing git printed. Database errors the
@@ -111,7 +121,7 @@ import pwd
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from types import MappingProxyType
@@ -141,6 +151,7 @@ from paw_backend.repositories.accounts import (
 from paw_backend.repositories.directories import (
     CheckoutDirectories,
     LocalCheckoutDirectories,
+    TreeRemoval,
 )
 from paw_backend.repositories.errors import (
     CheckoutChangedError,
@@ -148,8 +159,12 @@ from paw_backend.repositories.errors import (
     CheckoutGoneError,
     CheckoutInProgressError,
     CheckoutNotFoundError,
+    GitCommandError,
+    GitFailure,
     GitHubUnavailableError,
+    InputProblem,
     InvalidRepositoryInputError,
+    LinuxAccountUnavailableError,
     NoCloneSourceError,
     PathProblem,
     PathRejectedError,
@@ -159,6 +174,9 @@ from paw_backend.repositories.errors import (
     RemoteError,
     RemoteNotFoundError,
     RemoteProblem,
+    RemovalConfirmationError,
+    RemovalStepUpRequiredError,
+    RepositoryInUseError,
     RepositoryLimitError,
     RepositoryNameTakenError,
     RepositoryNotFoundError,
@@ -178,8 +196,10 @@ from paw_backend.repositories.github_connection import GhCliGitHubGateway, GhRun
 from paw_backend.repositories.limits import (
     DEFAULT_LIST_LIMIT,
     DEFAULT_LOCK_TIMEOUT_MS,
+    MAX_BLOCKING_TASKS,
     MAX_IDENTITY_SCAN_DIRECTORIES,
     MAX_LOCK_TIMEOUT_MS,
+    MAX_NAME_CHARS,
     MAX_REMOTES_PER_REPOSITORY,
     MAX_REPOSITORIES_PER_PROJECT,
     MAX_SCOPE_CHECKOUTS,
@@ -200,9 +220,14 @@ from paw_backend.repositories.records import (
     CheckoutState,
     Registered,
     Remote,
+    RemovalPreview,
     Repository,
     RepositoryDetail,
+    RepositoryRemoval,
     RepositorySource,
+    WorkingCopy,
+    WorkingCopyFailure,
+    WorkingCopyOutcome,
 )
 from paw_backend.repositories.ssh import SshCheckoutDirectories, SshGitRunner
 from paw_backend.repositories.transaction import transaction
@@ -223,6 +248,10 @@ from paw_backend.tools.scope import ScopedRepository, path_within
 logger = logging.getLogger(__name__)
 
 Clock = Callable[[], datetime]
+# The Passkey Step-up check of the caller's session (Decision 0107, 5 A): raises
+# when the session has none recent enough (the HTTP layer passes
+# ``AuthService.require_passkey_step_up`` bound to the session).
+StepUp = Callable[[], Awaitable[None]]
 
 _HUMAN_ROLES = (SystemRole.OWNER, SystemRole.ADMIN, SystemRole.USER)
 _AUTHZ_STATE = MappingProxyType(
@@ -478,6 +507,7 @@ class RepositoryService:
         repo_scoped: bool = False,
         project_resource: bool = False,
         require_active: bool = True,
+        include_removed: bool = False,
     ) -> tuple[Project, Repository | None]:
         """Lock and load the project, authorize, and load the repository if named.
 
@@ -487,13 +517,17 @@ class RepositoryService:
         ``repository`` resource that names ``resource_id`` (the audit then says
         which repository, or which new one, the decision was about). A named
         repository that is not in the project is ``RepositoryNotFoundError`` only
-        after the actor was allowed: a non-member learns nothing.
+        after the actor was allowed: a non-member learns nothing. A removed
+        repository (Decision 0107) is not in the project unless
+        ``include_removed``.
         """
         project = await self._load_project(session, project_id, lock)
         repository = (
             None
             if repository_id is None
-            else await store.get_repository(session, project.id, repository_id)
+            else await store.get_repository(
+                session, project.id, repository_id, include_removed=include_removed
+            )
         )
         member = await projects_store.get_member(session, project.id, actor.user_id)
         active = member is not None and member.status is MemberStatus.ACTIVE
@@ -636,6 +670,7 @@ class RepositoryService:
                     user_id=principal.user_id,
                     path=path,
                     state=CheckoutState.READY,
+                    managed=False,
                     now=now,
                     identity=identity,
                 )
@@ -857,6 +892,7 @@ class RepositoryService:
                     user_id=principal.user_id,
                     path=path,
                     state=CheckoutState.PENDING,
+                    managed=True,
                     now=now,
                 )
         except IntegrityError as error:
@@ -1057,6 +1093,7 @@ class RepositoryService:
                     user_id=principal.user_id,
                     path=path,
                     state=CheckoutState.PENDING,
+                    managed=True,
                     now=now,
                 )
         except IntegrityError as error:
@@ -1150,30 +1187,215 @@ class RepositoryService:
 
     # -- managing a repository -------------------------------------------------
 
-    async def remove_repository(
+    async def removal_preview(
         self, actor: Principal, project_id: uuid.UUID, repository_id: uuid.UUID
-    ) -> Repository:
-        """Remove the registration: the repository, remotes and everyone's checkouts.
+    ) -> RemovalPreview:
+        """What removing the repository would do now (Decision 0107, 8 A).
 
-        **Nothing on disk and nothing on GitHub is deleted** (``REQUIREMENTS.md``);
-        the users' directories stay and are simply no longer registered.
-        ``project.repo.add``; the project must be Active. Returns the removed record.
+        Reads only: the tasks that keep it from being removed (at most
+        ``MAX_BLOCKING_TASKS`` and their number), every checkout of it with its
+        owner's login name and whether its directory would be deleted, and so
+        whether the name must be typed and a Passkey Step-up given.
+        ``project.repo.remove`` (audited like the removal); the project must be
+        Active. A repository removed already is previewed too: what is left of
+        its working copies (a repeated removal deletes them again).
         """
         principal = self._human(actor)
         project_id = validate_uuid("project_id", project_id)
         repository_id = validate_uuid("repository_id", repository_id)
+        now = self._now()
         async with self._transaction() as session:
             _, repository = await self._guard(
                 session,
                 principal,
-                Capability.PROJECT_REPO_ADD,
+                Capability.PROJECT_REPO_REMOVE,
+                project_id,
+                lock=_Lock.NONE,
+                repository_id=repository_id,
+                include_removed=True,
+            )
+            assert repository is not None
+            blocking, total = (
+                ([], 0)
+                if repository.removed
+                else await store.tasks_using(
+                    session, repository.id, now, MAX_BLOCKING_TASKS
+                )
+            )
+            checkouts = await store.checkouts_of_repository(session, repository.id)
+        return RemovalPreview(
+            repository,
+            tuple(blocking),
+            total,
+            tuple(_working_copy(checkout, login) for checkout, login in checkouts),
+        )
+
+    async def remove_repository(
+        self,
+        actor: Principal,
+        project_id: uuid.UUID,
+        repository_id: uuid.UUID,
+        *,
+        confirm_name: str | None = None,
+        step_up: StepUp | None = None,
+    ) -> RepositoryRemoval:
+        """Remove the repository from its project (Decision 0107).
+
+        ``project.repo.remove`` (a Manager, or the Owner / Admin; audit
+        ``REQUIRED``); the project must be Active. Three steps:
+
+        1. One transaction (the project row, then the repository row, locked
+           ``FOR UPDATE``): refused with :class:`RepositoryInUseError` while a
+           task that is not over has the repository in its Working Set now, or
+           a write on it may still be running (nothing changes). When a working
+           copy will be deleted, ``confirm_name`` must be exactly the
+           repository's name (:class:`RemovalConfirmationError`) and
+           ``step_up`` is awaited in the transaction (it raises when the
+           session has no recent Passkey Step-up; without one,
+           :class:`RemovalStepUpRequiredError`). Then the row is marked
+           removed (it stays: the history names it), its remotes are deleted
+           (the URLs can be registered again) and so are the rows of the
+           checkouts whose directory is not deleted: an existing directory a
+           user registered, and a reservation whose clone has not finished
+           (that clone ends with ``CheckoutGoneError`` and leaves its
+           directory).
+        2. Outside a transaction, every ``managed`` ``ready`` checkout's
+           directory is deleted as its owner (``CheckoutDirectories
+           .remove_tree``: only the directory whose identity was recorded).
+           A failure leaves that one and goes on with the others.
+        3. A second transaction deletes the rows of the checkouts whose
+           directory is gone; the others stay, holding their path.
+
+        The same call on a removed repository repeats steps 1 to 3 for the
+        checkouts left (no task check: none can use it); with none left it
+        changes nothing. **Nothing on GitHub is touched** (Decision 0107, 7 A).
+        Returns the removed repository and what happened to each checkout; the
+        log gets one line with the repository's id and the counts only.
+        """
+        principal = self._human(actor)
+        project_id = validate_uuid("project_id", project_id)
+        repository_id = validate_uuid("repository_id", repository_id)
+        if confirm_name is not None:
+            confirm_name = _confirmation(confirm_name)
+        if step_up is not None and not callable(step_up):
+            raise TypeError("step_up must be a coroutine function")
+        now = self._now()
+        async with self._transaction() as session:
+            await self._guard(
+                session,
+                principal,
+                Capability.PROJECT_REPO_REMOVE,
                 project_id,
                 lock=_Lock.UPDATE,
                 repository_id=repository_id,
+                include_removed=True,
             )
-            assert repository is not None
-            await store.delete_repository(session, repository.id)
-        return repository
+            repository = await store.get_repository(
+                session,
+                project_id,
+                repository_id,
+                for_update=True,
+                include_removed=True,
+            )
+            assert repository is not None  # the project row is locked
+            if not repository.removed:
+                blocking, total = await store.tasks_using(
+                    session, repository.id, now, MAX_BLOCKING_TASKS
+                )
+                if total:
+                    raise RepositoryInUseError(tuple(blocking), total)
+            copies = [
+                (checkout, _working_copy(checkout, login))
+                for checkout, login in await store.checkouts_of_repository(
+                    session, repository.id, for_update=True
+                )
+            ]
+            if any(copy.to_delete for _, copy in copies):
+                if confirm_name != repository.name:
+                    raise RemovalConfirmationError()
+                if step_up is None:
+                    raise RemovalStepUpRequiredError()
+                await step_up()
+            if not repository.removed:
+                marked = await store.mark_removed(
+                    session, repository.id, principal.user_id, now
+                )
+                assert marked is not None  # locked above, not removed
+                repository = marked
+                await store.delete_remotes_of(session, repository.id)
+            await store.delete_checkouts(
+                session,
+                repository.id,
+                [checkout.id for checkout, copy in copies if not copy.to_delete],
+            )
+
+        outcomes: list[WorkingCopy] = []
+        for checkout, copy in copies:
+            if not copy.to_delete:
+                outcomes.append(_with_outcome(copy, WorkingCopyOutcome.KEPT))
+                continue
+            outcome, failure = await self._delete_working_copy(checkout)
+            outcomes.append(_with_outcome(copy, outcome, failure))
+        gone = [
+            copy.checkout_id
+            for copy in outcomes
+            if copy.to_delete
+            and copy.outcome in (WorkingCopyOutcome.REMOVED, WorkingCopyOutcome.ABSENT)
+        ]
+        if gone:
+            async with self._transaction() as session:
+                await store.delete_checkouts(session, repository.id, gone)
+        counts = {outcome: 0 for outcome in WorkingCopyOutcome}
+        for copy in outcomes:
+            assert copy.outcome is not None
+            counts[copy.outcome] += 1
+        logger.info(
+            "Repository removed (repository=%s, removed=%d, absent=%d, kept=%d,"
+            " failed=%d)",
+            repository.id,
+            counts[WorkingCopyOutcome.REMOVED],
+            counts[WorkingCopyOutcome.ABSENT],
+            counts[WorkingCopyOutcome.KEPT],
+            counts[WorkingCopyOutcome.FAILED],
+        )
+        return RepositoryRemoval(repository, tuple(outcomes))
+
+    async def _delete_working_copy(
+        self, checkout: Checkout
+    ) -> tuple[WorkingCopyOutcome, WorkingCopyFailure | None]:
+        """Delete one managed checkout's directory as its owner (step 2 of
+        ``remove_repository``); never raises but for a cancellation."""
+        remove_tree = getattr(self._directories, "remove_tree", None)
+        if not callable(remove_tree):
+            # Decision 0107's PR 3 gives both implementations ``remove_tree``.
+            return WorkingCopyOutcome.FAILED, WorkingCopyFailure.UNSUPPORTED
+        assert checkout.root_device is not None and checkout.root_inode is not None
+        try:
+            account = await self._accounts.account_of(checkout.user_id)
+            found = await remove_tree(
+                checkout.path, account, (checkout.root_device, checkout.root_inode)
+            )
+        except LinuxAccountUnavailableError:
+            return WorkingCopyOutcome.FAILED, WorkingCopyFailure.ACCOUNT_UNAVAILABLE
+        except GitCommandError as error:
+            if error.failure in (
+                GitFailure.SSH_UNAVAILABLE,
+                GitFailure.SSH_KEY_UNAVAILABLE,
+            ):
+                return WorkingCopyOutcome.FAILED, WorkingCopyFailure.SSH_UNAVAILABLE
+            return WorkingCopyOutcome.FAILED, WorkingCopyFailure.ERROR
+        except Exception as error:
+            # Only the type is logged (a message could name a path).
+            logger.warning(
+                "Deleting a working copy failed (checkout=%s, %s)",
+                checkout.id,
+                type(error).__name__,
+            )
+            return WorkingCopyOutcome.FAILED, WorkingCopyFailure.ERROR
+        mapped = _TREE_OUTCOMES.get(found) if isinstance(found, TreeRemoval) else None
+        if mapped is None:
+            return WorkingCopyOutcome.FAILED, WorkingCopyFailure.ERROR
+        return mapped
 
     async def add_remote(
         self,
@@ -1485,7 +1707,9 @@ class RepositoryService:
         ``WorkingSetRegistrations`` (issue #85):
         a repository that is not yet in a task's scope is decided on this ACL,
         which names its project (the broker requires it to be a project of the
-        task). ``None`` when no repository has this id, or its project is Deleted.
+        task). ``None`` when no repository has this id, it was removed from its
+        project (Decision 0107: no new task or Working Set takes it), or its
+        project is Deleted.
         """
         repository_id = validate_uuid("repository_id", repository_id)
         async with self._transaction() as session:
@@ -1514,6 +1738,56 @@ class RepositoryService:
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+# What ``CheckoutDirectories.remove_tree`` found -> the working copy's outcome.
+_TREE_OUTCOMES: MappingProxyType[
+    TreeRemoval, tuple[WorkingCopyOutcome, WorkingCopyFailure | None]
+] = MappingProxyType(
+    {
+        TreeRemoval.REMOVED: (WorkingCopyOutcome.REMOVED, None),
+        TreeRemoval.ABSENT: (WorkingCopyOutcome.ABSENT, None),
+        TreeRemoval.CHANGED: (WorkingCopyOutcome.FAILED, WorkingCopyFailure.CHANGED),
+        TreeRemoval.PARTIAL: (WorkingCopyOutcome.FAILED, WorkingCopyFailure.PARTIAL),
+        TreeRemoval.MOUNT_POINT: (
+            WorkingCopyOutcome.FAILED,
+            WorkingCopyFailure.MOUNT_POINT,
+        ),
+        TreeRemoval.REJECTED: (WorkingCopyOutcome.FAILED, WorkingCopyFailure.REJECTED),
+    }
+)
+
+
+def _confirmation(value: object) -> str:
+    """The typed confirmation, unchanged (Decision 0107, 6 A): a ``str`` of at
+    most a name's length; whether it matches is decided with the repository."""
+    if not isinstance(value, str):
+        raise InvalidRepositoryInputError("confirm_name", InputProblem.NOT_A_STRING)
+    if len(value) > MAX_NAME_CHARS:
+        raise InvalidRepositoryInputError("confirm_name", InputProblem.TOO_LONG)
+    return value
+
+
+def _working_copy(checkout: Checkout, login_name: str | None) -> WorkingCopy:
+    """A checkout of a repository being removed. Its directory is deleted when
+    PAW made it and it is ``ready`` (the identity a deletion checks is recorded
+    then; a reservation's clone cleans up after itself)."""
+    return WorkingCopy(
+        checkout_id=checkout.id,
+        user_id=checkout.user_id,
+        login_name=login_name,
+        managed=checkout.managed,
+        state=checkout.state,
+        to_delete=checkout.managed and checkout.state is CheckoutState.READY,
+    )
+
+
+def _with_outcome(
+    copy: WorkingCopy,
+    outcome: WorkingCopyOutcome,
+    failure: WorkingCopyFailure | None = None,
+) -> WorkingCopy:
+    return replace(copy, outcome=outcome, failure=failure)
 
 
 def _log_changed_root(checkout: Checkout, problem: PathProblem) -> None:

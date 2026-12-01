@@ -1,4 +1,6 @@
-"""Managing repositories: remove, remotes, ACL, reading, purge, Tool Broker seam.
+"""Managing repositories: remotes, ACL, reading, purge, Tool Broker seam.
+
+Removing a repository (Decision 0107) is ``test_repositories_service_remove``.
 
 Real PostgreSQL and the real Authorizer. Skipped unless ``PAW_TEST_DATABASE_URL`` is
 set.
@@ -10,7 +12,6 @@ import uuid
 from sqlalchemy import text
 
 from paw_backend.authz import Authorizer, Capability, Principal, ProjectState, Resource
-from paw_backend.authz.audit import AuditEvent
 from paw_backend.authz.capabilities import RepoPermission
 from paw_backend.authz.policy import Reason
 from paw_backend.authz.roles import ProjectRole
@@ -78,85 +79,6 @@ class ManageTestCase(PostgresRepositoryTestCase):
         with self.subTest(role="outsider"):
             with self.assertRaises(ProjectUnavailableError):
                 await call(self.actor(self.outsider))
-
-
-@requires_postgres
-class RemoveRepositoryTest(ManageTestCase):
-    async def test_a_manager_removes_the_registration_of_everyone(self):
-        self.seed_checkout(self.repository, self.project_id, self.manager, "/a/one")
-        self.seed_checkout(self.repository, self.project_id, self.contributor, "/b/one")
-        other = self.seed_repository(self.project_id, name="other")
-        self.seed_checkout(other, self.project_id, self.manager, "/a/two")
-
-        removed = await self.service.remove_repository(
-            self.actor(self.manager), self.project_id, self.repository
-        )
-
-        self.assertEqual((removed.id, removed.name), (self.repository, "tool"))
-        self.assertEqual(
-            [r["name"] for r in self.repository_rows(self.project_id)], ["other"]
-        )
-        self.assertEqual(self.remote_urls(self.repository), [])
-        self.assertEqual([c["path"] for c in self.checkout_rows()], ["/a/two"])
-
-    async def test_no_file_and_no_remote_repository_is_deleted(self):
-        home = self.account(self.manager).home
-        path = f"{home}/src/tool"
-        self.world.make_repository(path)
-        self.seed_checkout(self.repository, self.project_id, self.manager, path)
-
-        await self.service.remove_repository(
-            self.actor(self.manager), self.project_id, self.repository
-        )
-
-        self.assertTrue(fs.isdir(f"{path}/.git"))
-        self.assertEqual(fs.read(path, "code.txt"), "code\n")
-
-    async def test_the_audit_names_the_repository(self):
-        await self.service.remove_repository(
-            self.actor(self.manager), self.project_id, self.repository
-        )
-        (event,) = self.sink.events
-        self.assertIsInstance(event, AuditEvent)
-        self.assertEqual(
-            (event.action, event.decision, event.resource_kind, event.resource_id),
-            ("project.repo.add", "allow", "repository", self.repository),
-        )
-
-    async def test_only_a_manager_can_remove(self):
-        await self._denied(
-            lambda actor: self.service.remove_repository(
-                actor, self.project_id, self.repository
-            )
-        )
-        self.assertEqual(len(self.repository_rows(self.project_id)), 1)
-
-    async def test_the_project_must_be_active(self):
-        for status in (ProjectStatus.ARCHIVED, ProjectStatus.PENDING_DELETION):
-            project = self.seed_project(status, name="Other")
-            self.seed_manager(project, self.manager)
-            repository = self.seed_repository(project)
-            with self.subTest(status=status):
-                with self.assertRaises(ProjectNotActiveError):
-                    await self.service.remove_repository(
-                        self.actor(self.manager), project, repository
-                    )
-                self.assertEqual(len(self.repository_rows(project)), 1)
-
-    async def test_a_repository_of_another_project_or_a_missing_one_is_not_found(self):
-        other = self.seed_project(name="Other")
-        self.seed_manager(other, self.manager)
-        foreign = self.seed_repository(other, name="foreign")
-        for project, repository in (
-            (self.project_id, uuid.uuid4()),
-            (self.project_id, foreign),
-        ):
-            with self.subTest(repository=repository == foreign):
-                with self.assertRaises(RepositoryNotFoundError):
-                    await self.service.remove_repository(
-                        self.actor(self.manager), project, repository
-                    )
-        self.assertEqual(len(self.repository_rows(other)), 1)
 
 
 @requires_postgres

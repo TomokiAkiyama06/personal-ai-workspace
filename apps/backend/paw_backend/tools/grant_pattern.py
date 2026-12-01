@@ -58,6 +58,7 @@ _NEVER_CAPABILITIES = frozenset(
         Capability.PROJECT_AGENT_POLICY_MANAGE,
         Capability.PROJECT_LIFECYCLE_MANAGE,
         Capability.PROJECT_REPO_ADD,
+        Capability.PROJECT_REPO_REMOVE,
         Capability.PROJECT_TASK_WORKING_SET_MANAGE,
         Capability.ACCOUNT_MANAGE,
         Capability.SHARED_MEMORY_MANAGE,
