@@ -78,6 +78,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from paw_backend.config import Settings
+from paw_backend.repositories.directories import TreeRemoval
 from paw_backend.repositories.errors import (
     GitCommandError,
     GitFailure,
@@ -388,12 +389,27 @@ def build_remote_command(
     return " ".join(shlex.quote(word) for word in words)
 
 
-def build_directory_command(op: str, path: str) -> str:
+def build_directory_command(
+    op: str, path: str, identity: tuple[int, int] | None = None
+) -> str:
     """``paw-dir/v1 <op> <path>`` (Decision 0097), each word quoted like
-    :func:`build_remote_command`'s. ``op`` is ``mkdir`` or ``rmdir``."""
-    if op not in ("mkdir", "rmdir"):
-        raise ValueError("op must be mkdir or rmdir")
-    return " ".join(shlex.quote(word) for word in (DIRECTORY_TAG, op, path))
+    :func:`build_remote_command`'s. ``op`` is ``mkdir`` or ``rmdir``; or
+    ``rmtree``, which also carries the checkout's recorded ``(st_dev,
+    st_ino)`` as ``identity`` (Decision 0107, 2 A)."""
+    if op not in ("mkdir", "rmdir", "rmtree"):
+        raise ValueError("op must be mkdir, rmdir or rmtree")
+    words = [DIRECTORY_TAG, op, path]
+    if op == "rmtree":
+        if (
+            not isinstance(identity, tuple)
+            or len(identity) != 2
+            or not all(type(n) is int and 0 <= n < 2**64 for n in identity)
+        ):
+            raise ValueError("rmtree needs the identity (st_dev, st_ino)")
+        words += [str(n) for n in identity]
+    elif identity is not None:
+        raise ValueError("only rmtree takes an identity")
+    return " ".join(shlex.quote(word) for word in words)
 
 
 def ssh_arguments(
@@ -535,14 +551,24 @@ class SshGitRunner:
         )
 
     async def run_directory(
-        self, op: str, path: str, *, account: LinuxAccount, timeout_s: float
+        self,
+        op: str,
+        path: str,
+        *,
+        account: LinuxAccount,
+        timeout_s: float,
+        identity: tuple[int, int] | None = None,
     ) -> GitResult:
         """``paw-dir/v1 <op> <path>`` as ``account`` (Decision 0097): the
         wrapper makes (``mkdir``) or removes an empty (``rmdir``) managed
-        checkout directory. The same key, options and limits as :meth:`run`;
-        :class:`SshCheckoutDirectories` reads the answer."""
+        checkout directory, or deletes one whose identity is ``identity``
+        (``rmtree``, Decision 0107). The same key, options and limits as
+        :meth:`run`; :class:`SshCheckoutDirectories` reads the answer."""
         return await self._remote(
-            op, build_directory_command(op, path), account=account, timeout_s=timeout_s
+            op,
+            build_directory_command(op, path, identity),
+            account=account,
+            timeout_s=timeout_s,
         )
 
     async def _remote(
@@ -627,6 +653,20 @@ _DIRECTORY_PROBLEMS = {
     )
 }
 _DIRECTORY_PROBLEM_CODE = 1
+#: What ``paw-dir/v1 rmtree`` answers (exit status 0 or 1, one word on
+#: stdout) and what it means here (Decision 0107, 2 A). Any other answer is
+#: not a fact about the checkout (``GitCommandError``).
+_TREE_ANSWERS = {
+    (0, "removed"): TreeRemoval.REMOVED,
+    (0, "absent"): TreeRemoval.ABSENT,
+    (1, "changed"): TreeRemoval.CHANGED,
+    (1, "partial"): TreeRemoval.PARTIAL,
+    (1, "mount_point"): TreeRemoval.MOUNT_POINT,
+    (1, "symlink"): TreeRemoval.REJECTED,
+    (1, "not_owner"): TreeRemoval.REJECTED,
+    (1, "world_writable"): TreeRemoval.REJECTED,
+    (1, "not_a_directory"): TreeRemoval.REJECTED,
+}
 
 
 class SshCheckoutDirectories:
@@ -639,8 +679,11 @@ class SshCheckoutDirectories:
     (``paw-dir/v1 mkdir``: from the checkout root, every level opened with
     ``O_NOFOLLOW`` and the account's, the last one new) and removes it when a
     registration failed and it is still empty (``rmdir``; anything left in it
-    stays, as a directory a dead attempt left behind does). ``timeout_s`` bounds
-    each call (``RepositoryPolicy.git_timeout_s`` in ``from_policy``).
+    stays, as a directory a dead attempt left behind does). When its repository
+    is removed from the project, it deletes the checkout with everything in it
+    (``rmtree``, Decision 0107: only the recorded identity, never through a
+    link, stopping at a mount point). ``timeout_s`` bounds each call
+    (``RepositoryPolicy.git_timeout_s`` in ``from_policy``).
     """
 
     def __init__(self, runner: SshGitRunner, *, timeout_s: float = 30.0) -> None:
@@ -681,3 +724,29 @@ class SshCheckoutDirectories:
         except GitCommandError:
             return False
         return result.returncode == 0 and result.stdout == "removed\n"
+
+    async def remove_tree(
+        self, path: str, account: LinuxAccount, identity: tuple[int, int]
+    ) -> TreeRemoval:
+        """Delete the managed checkout ``path`` as ``account`` when its
+        ``(st_dev, st_ino)`` is ``identity`` (``paw-dir/v1 rmtree``, Decision
+        0107, 2 A: the wrapper checks every level, the identity and the mount
+        points, and never follows a link). ``GitCommandError`` when ``ssh``
+        failed or the wrapper refused the call itself (a wrapper from before
+        Decision 0107 included: nothing was deleted)."""
+        result = await self.runner.run_directory(
+            "rmtree",
+            path,
+            account=account,
+            timeout_s=self.timeout_s,
+            identity=identity,
+        )
+        stdout = result.stdout
+        answer = (
+            _TREE_ANSWERS.get((result.returncode, stdout[:-1]))
+            if stdout.endswith("\n")
+            else None
+        )
+        if answer is None:
+            raise GitCommandError("rmtree", GitFailure.NONZERO_EXIT)
+        return answer

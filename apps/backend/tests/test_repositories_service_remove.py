@@ -44,6 +44,7 @@ from paw_backend.repositories import (
     RepositoryInUseError,
     RepositoryNotFoundError,
     RepositoryPermissionDeniedError,
+    RepositoryPolicy,
     WorkingCopyFailure,
     WorkingCopyOutcome,
     limits,
@@ -67,9 +68,10 @@ A = "https://github.com/acme/tool"
 
 
 class FakeTrees(LocalCheckoutDirectories):
-    """``LocalCheckoutDirectories`` with a scripted ``remove_tree`` (PR 3 gives
-    the real one): each call pops the next answer (a ``TreeRemoval`` or an
-    exception) and records what it was asked."""
+    """``LocalCheckoutDirectories`` with a scripted ``remove_tree`` (the real
+    one: ``tests/test_checkout_tree_removal.py``): each call pops the next
+    answer (a ``TreeRemoval`` or an exception) and records what it was
+    asked."""
 
     def __init__(self, *answers) -> None:
         self.answers = list(answers)
@@ -500,9 +502,42 @@ class WorkingCopyTest(RemovalTestCase):
         self.assertEqual(again.repository.removed_at, removal.repository.removed_at)
         self.assertEqual(self.checkout_rows(self.repository), [])
 
+    async def test_the_default_directories_delete_the_recorded_copy(self):
+        # ``LocalCheckoutDirectories`` (PR 3), below the policy's checkout
+        # root: the managed copy goes, an existing directory stays, a copy
+        # whose directory was replaced is ``changed`` and kept.
+        self.service = self.new_service(policy=RepositoryPolicy(workspace_subdir="paw"))
+        mine, my_path = self.managed_copy()
+        theirs, their_path = self.managed_copy(self.contributor)
+        os.rename(their_path, f"{their_path}-old")
+        self.world.make_repository(their_path)
+        existing = f"{self.account(self.viewer).home}/src/tool"
+        self.world.make_repository(existing)
+        self.seed_checkout(self.repository, self.project_id, self.viewer, existing)
+
+        removal = await self.remove(confirm_name="tool", step_up=StepUp())
+
+        by_id = {c.checkout_id: (c.outcome, c.failure) for c in removal.working_copies}
+        self.assertEqual(by_id[mine], (WorkingCopyOutcome.REMOVED, None))
+        self.assertEqual(
+            by_id[theirs], (WorkingCopyOutcome.FAILED, WorkingCopyFailure.CHANGED)
+        )
+        self.assertFalse(fs.lexists(my_path))
+        self.assertTrue(fs.isdir(f"{self.account(self.manager).home}/paw/alpha"))
+        self.assertEqual(fs.read(their_path, "code.txt"), "code\n")
+        self.assertEqual(fs.read(f"{their_path}-old", "code.txt"), "code\n")
+        self.assertEqual(fs.read(existing, "code.txt"), "code\n")
+        self.assertEqual(
+            [row["id"] for row in self.checkout_rows(self.repository)], [theirs]
+        )
+
     async def test_without_remove_tree_nothing_is_deleted(self):
         _, path = self.managed_copy()
-        # The default ``LocalCheckoutDirectories`` gains ``remove_tree`` in PR 3.
+
+        class NoTrees(LocalCheckoutDirectories):
+            remove_tree = None
+
+        self.service = self.new_service(directories=NoTrees())
         removal = await self.remove(confirm_name="tool", step_up=StepUp())
         (copy,) = removal.working_copies
         self.assertEqual(

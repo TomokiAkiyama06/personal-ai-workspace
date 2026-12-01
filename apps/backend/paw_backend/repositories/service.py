@@ -363,7 +363,9 @@ class RepositoryService:
         self._github = github or UnavailableGitHubGateway()
         self._clock = clock or _utc_now
         self._lock_timeout_ms = lock_timeout_ms
-        self._directories = directories or LocalCheckoutDirectories()
+        self._directories = directories or LocalCheckoutDirectories(
+            self._policy.workspace_subdir
+        )
 
     @classmethod
     def from_policy(
@@ -1367,7 +1369,8 @@ class RepositoryService:
         ``remove_repository``); never raises but for a cancellation."""
         remove_tree = getattr(self._directories, "remove_tree", None)
         if not callable(remove_tree):
-            # Decision 0107's PR 3 gives both implementations ``remove_tree``.
+            # Both real implementations have it (Decision 0107, PR 3); a
+            # double without it deletes nothing.
             return WorkingCopyOutcome.FAILED, WorkingCopyFailure.UNSUPPORTED
         assert checkout.root_device is not None and checkout.root_inode is not None
         try:
