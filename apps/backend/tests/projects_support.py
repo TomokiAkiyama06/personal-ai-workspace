@@ -42,6 +42,11 @@ __all__ = [
 # The instant every test "starts" at. Nothing here depends on the real clock.
 T0 = datetime(2026, 9, 24, 12, 0, 0, tzinfo=UTC)
 
+# The tests' own setup (cleaning, ``set_project``) never waits for a lock on purpose:
+# a lock that a failed test left behind must fail the next step after this long,
+# not hang the whole run (Issue #338; as in ``provenance_support``).
+SETUP_LOCK_TIMEOUT = "10s"
+
 
 class FakeClock:
     """An injectable clock that only moves when the test says so."""
@@ -113,6 +118,7 @@ class PostgresProjectTestCase(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def clean_tables(cls) -> None:
         with cls.engine.begin() as connection:
+            connection.execute(text(f"SET LOCAL lock_timeout = '{SETUP_LOCK_TIMEOUT}'"))
             connection.execute(text("TRUNCATE project_members, projects CASCADE"))
             connection.execute(text("TRUNCATE users CASCADE"))
 
@@ -298,6 +304,7 @@ class PostgresProjectTestCase(unittest.IsolatedAsyncioTestCase):
     def set_project(self, project_id: UUID, **values: Any) -> None:
         """Change columns of a project directly (to set up a state)."""
         with self.engine.begin() as connection:
+            connection.execute(text(f"SET LOCAL lock_timeout = '{SETUP_LOCK_TIMEOUT}'"))
             connection.execute(
                 text(
                     "UPDATE projects SET "
