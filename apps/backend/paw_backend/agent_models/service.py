@@ -36,7 +36,12 @@ It is also what the creation of a task asks (Decision 0103, 1 A and 4 A, 1):
   to a name; a chosen model that is not allowed now, or one of a kind the
   deployment does not enable, is :class:`ModelNotAllowedError` (the API's 422
   ``model_not_allowed``: no task is created). A kind whose default is not a
-  verified model gets none (its stages send nothing: ``model_not_allowed``).
+  verified model keeps that default's name all the same (Codex review of
+  #366): its stages then send nothing (``model_not_allowed``), and never the
+  runtime configuration's model in its place (a task without a model of a
+  kind is one created before revision ``0342``). A kind without any default
+  (rows the service never writes), or whose default has a shape a task
+  cannot keep, is :class:`ModelNotAllowedError`.
 
 The policy is read from the database on every call (no cache: a change is
 seen by the next session and the next probe without a restart).
@@ -59,6 +64,18 @@ from paw_backend.agent_models.verified import verified_models
 from paw_backend.authz import Authorizer, Capability, Principal, Resource
 from paw_backend.authz.policy import Reason
 from paw_backend.connections.domain import ConnectionKind
+from paw_backend.connections.errors import InvalidConnectionInputError
+from paw_backend.connections.validation import validate_model
+
+
+def _storable(model: str) -> bool:
+    """A name a task can keep (the shape of ``connection_usage.model``; a
+    runtime configuration's model may be of a wider one)."""
+    try:
+        validate_model("model", model)
+    except InvalidConnectionInputError:
+        return False
+    return True
 
 
 class ModelNotAllowedError(Exception):
@@ -301,9 +318,11 @@ class AgentModelGate:
                 assert type(model) is str
                 resolved[kind] = model
                 continue
-            default = self._default(kind, policy)
-            if default is not None:
-                resolved[kind] = default
+            # The default as named, verified or not (see the module).
+            default = self._configured[kind] if policy is None else policy.default_model
+            if default is None or not _storable(default):
+                raise ModelNotAllowedError()
+            resolved[kind] = default
         return resolved
 
 

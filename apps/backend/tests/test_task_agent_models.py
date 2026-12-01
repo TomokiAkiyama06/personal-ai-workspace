@@ -160,10 +160,32 @@ class GateTest(unittest.IsolatedAsyncioTestCase):
         codex = (await gate.task_choices())[0]
         self.assertEqual([m.model for m in codex.models], [OTHER_CODEX])
         self.assertIsNone(codex.default)
-        # No default: the kind keeps no model (its stages send nothing).
-        self.assertEqual(await gate.resolve_task_models({}), {CLAUDE: OPUS})
+        # The task keeps the unavailable default's name (Codex review of
+        # #366): its stages send nothing, never the configured model.
+        self.assertEqual(
+            await gate.resolve_task_models({}), {CODEX: "gpt-gone", CLAUDE: OPUS}
+        )
         with self.assertRaises(ModelNotAllowedError):
             await gate.resolve_task_models({CODEX: "gpt-gone"})
+
+    async def test_an_unverified_configured_default_is_kept_as_named(self):
+        gate = AgentModelGate({**CONFIGURED, CODEX: "gpt-unverified"}, Store())
+        self.assertEqual(
+            await gate.resolve_task_models({}),
+            {CODEX: "gpt-unverified", CLAUDE: OPUS},
+        )
+        self.assertFalse(await gate.allows(CODEX, "gpt-unverified"))
+        # A default a task cannot keep (the configuration's wider shape), or
+        # none at all: no task.
+        wide = AgentModelGate({**CONFIGURED, CODEX: "gpt+wide@x"}, Store())
+        with self.assertRaises(ModelNotAllowedError):
+            await wide.resolve_task_models({})
+        no_default = AgentModelGate(
+            CONFIGURED,
+            Store({CODEX: KindPolicy(CODEX, (AllowedModel(OTHER_CODEX, False),))}),
+        )
+        with self.assertRaises(ModelNotAllowedError):
+            await no_default.resolve_task_models({})
 
     async def test_only_the_kinds_the_deployment_enables(self):
         gate = AgentModelGate(CONFIGURED, Store(), task_kinds=frozenset({CLAUDE}))
@@ -495,6 +517,27 @@ class TaskModelsApiTest(PostgresRepositoryTestCase):
         self.assertEqual(
             dict(snapshot.agent_models), {"codex": TEST_CODEX_MODEL, "claude": OPUS}
         )
+
+    async def test_a_replayed_request_answers_its_task_whatever_the_policy(self):
+        # Codex review of #366: the key's task, not a new admission.
+        await self.allow(CODEX, TEST_CODEX_MODEL, OTHER_CODEX)
+        first = await self.create(
+            agent_models={"codex": OTHER_CODEX}, request_key="form-1"
+        )
+        self.assertEqual(first.status_code, 201, first.text)
+        await self.allow(CODEX, TEST_CODEX_MODEL)  # OTHER_CODEX not allowed now
+        again = await self.create(
+            agent_models={"codex": OTHER_CODEX}, request_key="form-1"
+        )
+        self.assertEqual(again.json()["id"], first.json()["id"])
+        self.assertEqual(again.json()["agent_models"]["codex"], OTHER_CODEX)
+        self.app.state.task_models = AgentModelGate(CONFIGURED, Store(error=OSError()))
+        again = await self.create(request_key="form-1")
+        self.assertEqual(again.json()["id"], first.json()["id"])
+        self.assertEqual(self.task_count(), 1)
+        # Another key is admitted as a new task.
+        refused = await self.create(request_key="form-2")
+        self.assertEqual(refused.status_code, 503)
 
     async def test_no_model_name_in_the_audit_or_the_event(self):
         response = await self.create(agent_models={"claude": OPUS})

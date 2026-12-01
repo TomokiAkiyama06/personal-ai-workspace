@@ -1097,6 +1097,20 @@ async def _created_before(
     return None if found is None else _Replayed(found)
 
 
+async def _replayed(
+    request: Request, project_id: uuid.UUID, principal: Principal, key: str
+) -> _Replayed | None:
+    """The task the person's ``key`` already created in the project, read
+    before a new creation is admitted (no lock: the creation's transaction
+    decides a race)."""
+    database: Database = request.app.state.database
+    async with database.session() as session, session.begin():
+        await _read_only(session)
+        return await _created_before(
+            session, project_id, principal.user_id, key, uuid.uuid4()
+        )
+
+
 def _enqueue(
     execution: TaskExecution,
     preset: BudgetPreset,
@@ -1161,6 +1175,14 @@ async def create_task(
             "invalid_command_argument",
             f"instruction must be 1 to {MAX_INSTRUCTION_LENGTH} characters",
         )
+    if body.request_key is not None:
+        # A repeated request answers the task its key created before the
+        # models are admitted again (Codex review of #366): that task keeps
+        # the models it was created with, whatever the policy says now. The
+        # creation's own transaction checks the key again, under its lock.
+        replayed = await _replayed(request, project_id, principal, body.request_key)
+        if replayed is not None:
+            return await _detail(request, principal, replayed.task_id)
     agent_models = await _resolve_models(request, dict(body.agent_models))
     try:
         with _task_errors():
