@@ -14,9 +14,11 @@ and once as the unprivileged application role (``test_projects_grants``).
 
 import ast
 import asyncio
+import contextlib
 import subprocess
 import sys
 import unittest
+from collections.abc import AsyncIterator, Coroutine
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -716,6 +718,28 @@ class GateIsMandatoryTest(unittest.TestCase):
 class GateRaceTest(GateTestCase):
     """A write and a lifecycle change that overlap are serialised by the row lock."""
 
+    @contextlib.asynccontextmanager
+    async def round_holding_the_project(
+        self, write: Coroutine[Any, Any, Any]
+    ) -> AsyncIterator[tuple[Any, asyncio.Task]]:
+        """One round of a loop: the project row held ``FOR UPDATE``, ``write`` spawned.
+
+        Yields ``(holder, task)``. When the round ends, also through a failure that
+        its ``subTest`` reports before the loop goes on, the lock is released and the
+        task is cancelled (Issue #338): a lock left behind would make the next
+        round's ``set_project`` wait for it for ever instead of failing.
+        """
+        holder = self.lock_project(self.project_id)
+        task = self.spawn(write)
+        try:
+            yield holder, task
+        finally:
+            _, transaction = holder
+            if transaction.is_active:
+                transaction.rollback()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     def deleting(self):
         service = self.new_service(lock_timeout_ms=30_000)
         return self.spawn(
@@ -780,15 +804,17 @@ class GateRaceTest(GateTestCase):
                     deletion_scheduled_at=None,
                 )
                 before = self.rows_of_tasks()
-                holder = self.lock_project(self.project_id)
-                creating = self.spawn(self.create())
-                await self.wait_until_blocked()
+                async with self.round_holding_the_project(self.create()) as (
+                    holder,
+                    creating,
+                ):
+                    await self.wait_until_blocked()
 
-                self.commit_lifecycle_change(status, holder)
+                    self.commit_lifecycle_change(status, holder)
 
-                with self.assertRaises(ProjectNotActiveError):
-                    async with asyncio.timeout(DEADLINE):
-                        await creating
+                    with self.assertRaises(ProjectNotActiveError):
+                        async with asyncio.timeout(DEADLINE):
+                            await creating
                 self.assertEqual(self.rows_of_tasks(), before)
 
     async def test_a_deletion_that_commits_first_refuses_retry_and_restart(self):
@@ -806,17 +832,16 @@ class GateRaceTest(GateTestCase):
                 )
                 task_id = await self.seed_task(state)
                 before = (self.task_columns(task_id), self.commands(task_id))
-                holder = self.lock_project(self.project_id)
-                executing = self.spawn(
+                async with self.round_holding_the_project(
                     self.tasks.execute(task_id, command, actor=actor)
-                )
-                await self.wait_until_blocked()
+                ) as (holder, executing):
+                    await self.wait_until_blocked()
 
-                self.commit_lifecycle_change("pending_deletion", holder)
+                    self.commit_lifecycle_change("pending_deletion", holder)
 
-                with self.assertRaises(ProjectNotActiveError):
-                    async with asyncio.timeout(DEADLINE):
-                        await executing
+                    with self.assertRaises(ProjectNotActiveError):
+                        async with asyncio.timeout(DEADLINE):
+                            await executing
                 self.assertEqual(
                     (self.task_columns(task_id), self.commands(task_id)), before
                 )
