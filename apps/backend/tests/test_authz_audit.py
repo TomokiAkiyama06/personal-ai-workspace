@@ -437,6 +437,7 @@ class FailClosedTest(unittest.IsolatedAsyncioTestCase):
             Capability.PROJECT_PR_CREATE,
             Capability.PROJECT_TASK_RUN,
             Capability.PROJECT_REPO_ADD,
+            Capability.PROJECT_REPO_REMOVE,
             Capability.PROJECT_SETTINGS_MANAGE,
             Capability.PROJECT_MEMORY_MANAGE,
             Capability.PR_CREATE,

@@ -446,6 +446,30 @@ class RecoveryPostgresTest(PostgresProjectTestCase):
         self.assertEqual("target_not_empty", again.refused)
         self.assertEqual(after, {table: self.rows(table) for table in TARGET_TABLES})
 
+    async def test_a_repository_removed_from_its_project_is_not_backed_up(
+        self,
+    ) -> None:
+        # Decision 0107: restored, it would be registered again, perhaps under a
+        # name another repository of the project has now.
+        with self.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO repositories (id, project_id, name, default_branch,"
+                    " source, created_at, updated_at, removed_at) SELECT :id,"
+                    " project_id, 'removed-one', 'main', 'github_clone', now(),"
+                    " now(), now() FROM repositories LIMIT 1"
+                ),
+                {"id": uuid4()},
+            )
+        await self.back_up()
+        clone = self.world.clone()
+        everything = b"".join(
+            path.read_bytes()
+            for path in clone.rglob("*")
+            if path.is_file() and ".git" not in path.parts
+        )
+        self.assertNotIn(b"removed-one", everything)
+
     async def test_the_memories_of_a_skipped_repository_are_held_back(self) -> None:
         # A repository whose name has a credential is skipped (registered again
         # by hand, under a new id): its repo memories are not restored with the

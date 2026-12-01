@@ -86,6 +86,8 @@ ADMIN_CAPS = USER_CAPS | {
     "project.lifecycle.manage",
     # Issue #129 (Decision 0049): a crashed process's write reservation.
     "project.task.write_reservation.release",
+    # Issue #364 (Decision 0107, 5 A): remove a repository from a project.
+    "project.repo.remove",
     # Issue #33 (Decision 0055): Kaggle / Full GPU Mode.
     "admin.compute.full_gpu",
     # Issue #52 (Decision 0059): the System Health detail.
@@ -127,6 +129,8 @@ MANAGER_CAPS = CONTRIBUTOR_CAPS | {
     "project.lifecycle.manage",
     # Issue #129 (Decision 0049): the Manager, not every Contributor.
     "project.task.write_reservation.release",
+    # Issue #364 (Decision 0107, 5 A): stronger than adding one.
+    "project.repo.remove",
 }
 PROJECT_MATRIX = {
     ProjectRole.MANAGER: MANAGER_CAPS,
@@ -198,6 +202,8 @@ NON_DELEGABLE_CAPS = {
     "project.lifecycle.manage",
     # Issue #129 (Decision 0049): a person checks the executor is gone.
     "project.task.write_reservation.release",
+    # Issue #364 (Decision 0107, 5 A): it deletes people's working copies.
+    "project.repo.remove",
     # Issue #33 (Decision 0055): holding every local task for an exclusive job.
     "admin.compute.full_gpu",
     # Issue #52 (Decision 0059): no agent needs to watch the system.

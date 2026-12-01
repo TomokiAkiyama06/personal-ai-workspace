@@ -234,6 +234,16 @@ class NoTargetRepositoryError(WorkingSetError):
     message = "The task has no target repository"
 
 
+class RepositoryRemovedError(WorkingSetError):
+    """A repository of the change, or of the task's Working Set now, was removed
+    from its project (issue #364, Decision 0107, 3 A and 4 A): a new task, a
+    Working Set that takes it, and Start / Resume / Unblock / Retry / Restart of
+    a task that has it are refused. Nothing is written."""
+
+    code = "repository_removed"
+    message = "A repository of the task was removed from its project"
+
+
 class ReadOnlyTaskError(WorkingSetError):
     """A change that would let a read-only task write (issue #279, Decision 0094,
     1 A): its Working Set holds ``referenced`` repositories only, so making one

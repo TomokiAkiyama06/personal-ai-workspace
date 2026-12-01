@@ -140,6 +140,11 @@ class Capability(StrEnum):
     # Manager, and Owner / Admin. Not delegable; a Passkey Step-up besides
     # (``projects.task_write_release``).
     PROJECT_TASK_WRITE_RESERVATION_RELEASE = "project.task.write_reservation.release"
+    # Remove one repository from the project, deleting the working copies PAW
+    # made of it (issue #364, Decision 0107, 5 A): project Manager, and Owner /
+    # Admin. Stronger than ``project.repo.add`` (another member's working copy
+    # can go); not delegable; a Passkey Step-up when a working copy is deleted.
+    PROJECT_REPO_REMOVE = "project.repo.remove"
 
 
 class RepoPermission(StrEnum):
@@ -280,6 +285,8 @@ CAPABILITIES: MappingProxyType[Capability, CapabilityInfo] = MappingProxyType(
         # because an agent's executor may still be writing; a person decides,
         # after checking that the executor is gone.
         C.PROJECT_TASK_WRITE_RESERVATION_RELEASE: _info(Scope.PROJECT, delegable=False),
+        # Not delegable (Decision 0107, 5 A): it deletes people's working copies.
+        C.PROJECT_REPO_REMOVE: _info(Scope.PROJECT, delegable=False),
     }
 )
 del C

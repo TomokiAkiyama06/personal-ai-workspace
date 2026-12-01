@@ -45,9 +45,12 @@ _STATEMENTS: dict[str, str] = {
         "SELECT project_id, user_id, role, status, invited_at, invite_expires_at,"
         " joined_at FROM project_members ORDER BY project_id, user_id"
     ),
+    # The registered repositories only: one removed from its project (Decision
+    # 0107) would come back registered, its name perhaps taken by another one.
     "repositories": (
         "SELECT id, project_id, name, default_branch, source, acl_allowed,"
-        " created_by, created_at, updated_at FROM repositories ORDER BY id"
+        " created_by, created_at, updated_at FROM repositories"
+        " WHERE removed_at IS NULL ORDER BY id"
     ),
     "remotes": (
         "SELECT repository_id, project_id, url, created_at"

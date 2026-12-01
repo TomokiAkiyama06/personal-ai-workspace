@@ -154,7 +154,9 @@ class UnregisterDuringCreateCheckoutTest(RaceTestCase):
             await task
         self.assertDirectoryKept(path)
         self.assertEqual(self.checkout_rows(), [])
-        self.assertEqual(self.repository_rows(self.project_id), [])
+        # Removed, not deleted (Decision 0107, 1 A): the row stays, marked.
+        (row,) = self.repository_rows(self.project_id)
+        self.assertIsNotNone(row["removed_at"])
 
     async def test_a_failure_of_the_operation_after_an_unregistration_keeps_it(self):
         gate = Gate("clone", then_fail=True)
@@ -281,9 +283,12 @@ class UnregisterDuringCloneFromGitHubTest(RaceTestCase):
         with self.assertRaises(CheckoutGoneError):
             await task
         self.assertDirectoryKept(path)
-        self.assertNotIn(
-            repository, [r["id"] for r in self.repository_rows(self.project_id)]
-        )
+        # Removed, not deleted (Decision 0107, 1 A): the late cleanup of the
+        # failed creation keeps a removed repository's row too.
+        (row,) = [
+            r for r in self.repository_rows(self.project_id) if r["id"] == repository
+        ]
+        self.assertIsNotNone(row["removed_at"])
         self.assertEqual(self.checkout_rows(), [])
 
     async def test_another_users_checkout_keeps_a_failed_repository_registered(self):

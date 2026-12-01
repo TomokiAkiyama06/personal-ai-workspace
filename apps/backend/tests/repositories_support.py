@@ -336,11 +336,13 @@ class PostgresRepositoryTestCase(PostgresProjectTestCase):
         state: str = "ready",
         created_at: Any = T0,
         identity: tuple[int, int] | None = None,
+        managed: bool = False,
     ) -> UUID:
         """Insert a checkout row. A ``ready`` one records the identity of ``path``.
 
         The identity is that of the directory when it exists, else a fake one
-        ``(1, 1)`` (for rows whose path is never looked at).
+        ``(1, 1)`` (for rows whose path is never looked at). ``managed``: PAW made
+        the directory (Decision 0107; removing the repository deletes it).
         """
         if state == "ready" and identity is None:
             try:
@@ -353,9 +355,9 @@ class PostgresRepositoryTestCase(PostgresProjectTestCase):
             connection.execute(
                 text(
                     "INSERT INTO repository_checkouts (id, repository_id, project_id,"
-                    " user_id, path, state, root_device, root_inode, created_at,"
-                    " updated_at) VALUES (:id, :r, :p, :u, :path, :state, :dev, :ino,"
-                    " :now, :now)"
+                    " user_id, path, state, root_device, root_inode, managed,"
+                    " created_at, updated_at) VALUES (:id, :r, :p, :u, :path, :state,"
+                    " :dev, :ino, :managed, :now, :now)"
                 ),
                 {
                     "id": checkout_id,
@@ -366,6 +368,7 @@ class PostgresRepositoryTestCase(PostgresProjectTestCase):
                     "state": state,
                     "dev": None if identity is None else identity[0],
                     "ino": None if identity is None else identity[1],
+                    "managed": managed,
                     "now": created_at,
                 },
             )

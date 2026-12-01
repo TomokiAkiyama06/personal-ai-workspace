@@ -153,6 +153,7 @@ class NonDelegableTest(unittest.TestCase):
         for capability in (
             Capability.PROJECT_SETTINGS_MANAGE,
             Capability.PROJECT_REPO_ADD,
+            Capability.PROJECT_REPO_REMOVE,
             Capability.PROJECT_MEMORY_MANAGE,
             Capability.PROJECT_MEMBERS_MANAGE,
             Capability.PROJECT_AGENT_POLICY_MANAGE,

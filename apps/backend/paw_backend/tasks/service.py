@@ -100,9 +100,11 @@ from sqlalchemy import (
     BindParameter,
     ColumnElement,
     bindparam,
+    column,
     func,
     or_,
     select,
+    table,
     text,
     update,
 )
@@ -136,6 +138,7 @@ from paw_backend.tasks.errors import (
     NoTargetRepositoryError,
     ReadOnlyTaskError,
     RepositoryNotInAttemptError,
+    RepositoryRemovedError,
     RepositoryRoleInsufficientError,
     RepositoryRoleUnresolvedError,
     RepositoryWriteHolderAliveError,
@@ -254,6 +257,23 @@ class InTransactionStep(Protocol):
 # Pause, Resume, Wait, Unblock, Begin evaluation and Complete are not: work that
 # already runs is not stopped, and a stop must always be possible.
 _GATED_COMMANDS = frozenset({TaskCommand.START, TaskCommand.RETRY, TaskCommand.RESTART})
+# The commands that put a task (back) to work on its Working Set: refused while a
+# repository of it was removed from its project (issue #364, Decision 0107, 3 A
+# and 4 A). Cancel, Fail, Stop Now and the rest still go ahead.
+_REVIVING_COMMANDS = frozenset(
+    {
+        TaskCommand.START,
+        TaskCommand.RESUME,
+        TaskCommand.UNBLOCK,
+        TaskCommand.RETRY,
+        TaskCommand.RESTART,
+    }
+)
+# The registration of a repository, as far as the task lane reads it: its id and
+# whether it was removed from its project (Decision 0107). Named here, not
+# imported: ``tasks`` does not import ``repositories`` (the dependency runs the
+# other way), and ``task_repositories.repository_id`` has no foreign key.
+_REPOSITORIES = table("repositories", column("id"), column("removed_at"))
 
 _STEP_ACTIVE_STATES = frozenset(
     {TaskState.RUNNING, TaskState.WAITING, TaskState.EVALUATING}
@@ -837,7 +857,10 @@ class TaskService:
 
         The project is locked ``FOR SHARE`` (``project_gate``) in the
         transaction of the insert and must be Active, otherwise
-        ``ProjectNotActiveError`` is raised and nothing is written.
+        ``ProjectNotActiveError`` is raised and nothing is written. Then the
+        repositories of the Working Set are locked ``FOR SHARE``: one removed
+        from its project is ``RepositoryRemovedError`` (issue #364, Decision
+        0107), nothing written.
 
         ``in_transaction`` (``None`` or a coroutine function, see
         ``InTransactionStep``) runs in the same transaction, after the task, its
@@ -909,6 +932,10 @@ class TaskService:
         async with self._database.session() as session, session.begin():
             # First, before any write: a refused project leaves no trace.
             await self._project_gate.require_active(session, project_id)
+            # Then the repositories (Decision 0107: a removed one starts no task).
+            await self._refuse_removed(
+                session, [entry.repository_id for entry in working_set]
+            )
             session.add(task)
             # No relationship() links the rows, so the task must be flushed
             # before the rows that reference it.
@@ -1008,6 +1035,9 @@ class TaskService:
         Retry, Restart and Start also need the project to be Active (``project_gate``;
         ``ProjectNotActiveError``, nothing written; judged after
         the transition, so an illegal command is reported as such first).
+        Start, Resume, Unblock, Retry and Restart are refused while a repository
+        of the task's Working Set was removed from its project
+        (``RepositoryRemovedError``, nothing written; issue #364, Decision 0107).
         ``in_transaction`` (``None`` or a coroutine function, see
         ``InTransactionStep``) runs in the same transaction, after the command's
         writes and before the commit; an exception it raises aborts the command.
@@ -1063,6 +1093,17 @@ class TaskService:
                 # project that is not Active. The task row is locked already; the
                 # project row follows.
                 await self._project_gate.require_active(session, task.project_id)
+            if command in _REVIVING_COMMANDS:
+                # Work on a repository that was removed from its project does not
+                # start or go on (issue #364, Decision 0107, 4 A). After the
+                # project row: the lock order of every command.
+                await self._refuse_removed(
+                    session,
+                    [
+                        row.repository_id
+                        for row in await self._members(session, task.id)
+                    ],
+                )
 
             now = utcnow()
             step = await self._latest_step(session, task.id, task.attempt, lock=True)
@@ -1580,6 +1621,11 @@ class TaskService:
             ):
                 # A read-only task (issue #279) reads its repositories only.
                 raise ReadOnlyTaskError()
+            if role_after(operation) is not None:
+                # A repository removed from its project joins no Working Set and
+                # gets no new role in one (issue #364, Decision 0107, 3 A); taking
+                # it out of one is still possible.
+                await self._refuse_removed(session, [repository_id])
             rows = await self._repository_rows(session, task.id)
             row = next((r for r in rows if r.repository_id == repository_id), None)
             member = row if row is not None and row.removed_at is None else None
@@ -2297,6 +2343,31 @@ class TaskService:
         if task is None:
             raise TaskNotFoundError()
         return task
+
+    @staticmethod
+    async def _refuse_removed(
+        session: AsyncSession, repository_ids: Sequence[uuid.UUID]
+    ) -> None:
+        """``RepositoryRemovedError`` when one of the repositories was removed
+        from its project (issue #364, Decision 0107, 3 A).
+
+        Their registration rows are locked ``FOR SHARE`` (in id order) until the
+        caller's transaction ends: a removal locks the row ``FOR UPDATE`` and
+        reads the Working Sets after it, so either this transaction sees the
+        repository removed, or the removal waits and then sees what this one
+        wrote. An id with no row (never registered, or purged) is not this
+        check's to refuse: the caller decided the repositories before.
+        """
+        if not repository_ids:
+            return
+        rows = await session.execute(
+            select(_REPOSITORIES.c.id, _REPOSITORIES.c.removed_at)
+            .where(_REPOSITORIES.c.id.in_(sorted(set(repository_ids))))
+            .order_by(_REPOSITORIES.c.id)
+            .with_for_update(read=True)
+        )
+        if any(row.removed_at is not None for row in rows):
+            raise RepositoryRemovedError()
 
     @staticmethod
     async def _repository_rows(

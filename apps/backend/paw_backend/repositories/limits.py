@@ -92,3 +92,9 @@ MAX_CLONE_HOSTS = 8
 DEFAULT_SSH_CONNECT_TIMEOUT_S = 10
 MAX_SSH_CONNECT_TIMEOUT_S = 300
 DEFAULT_SSH_PORT = 22
+
+# --- removing a repository (Issue #364 / Decision 0107) ------------------------------
+
+# How many of the tasks that keep a repository from being removed are listed
+# (Decision 0107, 3 A); the total is always given too.
+MAX_BLOCKING_TASKS = 20

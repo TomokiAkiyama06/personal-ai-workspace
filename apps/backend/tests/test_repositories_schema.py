@@ -124,6 +124,8 @@ class ModelsMetadataTest(unittest.TestCase):
             {
                 (REPOSITORIES, ("project_id",)): ("projects", ("id",), "CASCADE"),
                 (REPOSITORIES, ("created_by",)): ("users", ("id",), "SET NULL"),
+                # Who removed it (revision 0364, Decision 0107).
+                (REPOSITORIES, ("removed_by",)): ("users", ("id",), "SET NULL"),
                 (REMOTES, ("repository_id", "project_id")): (
                     REPOSITORIES,
                     ("id", "project_id"),

@@ -342,6 +342,44 @@ class GhCommandError(RepositoryError):
         super().__init__(f"gh {operation} failed: {failure.value}")
 
 
+class RepositoryInUseError(RepositoryError):
+    """The repository cannot be removed: tasks use it (Decision 0107, 3 A).
+
+    ``tasks`` are at most ``limits.MAX_BLOCKING_TASKS`` of them
+    (``records.BlockingTask``: id, title, state; oldest first), ``total`` all of
+    them. Their titles are the caller's to show to an authorized caller only;
+    the message names none of them.
+    """
+
+    code = "repository_in_use"
+
+    def __init__(self, tasks: tuple, total: int) -> None:
+        self.tasks = tasks
+        self.total = total
+        super().__init__("Tasks use the repository")
+
+
+class RemovalConfirmationError(RepositoryError):
+    """Removing deletes working copies, and ``confirm_name`` is not exactly the
+    repository's name (Decision 0107, 6 A)."""
+
+    code = "confirmation_mismatch"
+
+    def __init__(self) -> None:
+        super().__init__("The confirmation does not match the repository's name")
+
+
+class RemovalStepUpRequiredError(RepositoryError):
+    """Removing deletes working copies, and the caller gave no Passkey Step-up
+    check (Decision 0107, 5 A). The HTTP layer passes one: the check itself
+    raises its own error when the session has no recent Step-up."""
+
+    code = "step_up_required"
+
+    def __init__(self) -> None:
+        super().__init__("A Passkey Step-up is required")
+
+
 class RepositoryBusyError(RepositoryError):
     """A row lock was not granted within ``lock_timeout_ms``; try again."""
 
