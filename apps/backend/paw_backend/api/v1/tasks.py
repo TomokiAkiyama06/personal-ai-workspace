@@ -13,6 +13,10 @@ over HTTP (issue #185, Decision 0067 Approved; the screens of PAW-062, #48).
   the tool calls of the current step and the budget, and whether the task has a
   result to read (``result``: ``none`` / ``available`` / ``hidden``; Decision
   0098, 7) without the result itself (the detail is read every few seconds).
+  A repository removed from its project since (issue #364, Decision 0107, 4 A)
+  is still listed, by its name, with ``removed: true``; while it is in the
+  Working Set, Start / Resume / Unblock / Retry / Restart are refused with 409
+  ``repository_removed`` (``POST /tasks/{task_id}/controls``).
 * ``GET /tasks/{task_id}/result`` (``project.read`` on the task's project; issue
   #290, Decision 0098): the result of a read-only task that is ``completed``
   (``complete`` event's ``detail.result``: the ``key``, ``role``, ``title`` and
@@ -273,6 +277,8 @@ class TaskRepositoryOut(BaseModel):
     review: str
     evaluation: str
     pull_request: PullRequestRefOut | None
+    # Removed from its project (Decision 0107, 4 A): the history still names it.
+    removed: bool
 
 
 class ToolCallOut(BaseModel):
@@ -399,6 +405,8 @@ class PullRequestOut(BaseModel):
     task_id: uuid.UUID
     task_title: str
     repository: str
+    # The repository was removed from its project (Decision 0107, 4 A).
+    repository_removed: bool
     branch: str | None
     base: str
     review: str
@@ -708,6 +716,7 @@ async def _detail(
                         state=pull_request.state.value,
                     )
                 ),
+                removed=repository.removed,
             )
         )
     target = next(
@@ -1300,6 +1309,7 @@ def _pull_request(item: views.PullRequestItem) -> PullRequestOut:
         task_id=item.task_id,
         task_title=item.task_title,
         repository=item.repository,
+        repository_removed=item.repository_removed,
         branch=item.branch,
         base=item.base,
         review=item.review.value,

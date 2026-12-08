@@ -110,6 +110,8 @@ class PullRequestItem:
     task_id: uuid.UUID
     task_title: str
     repository: str
+    # Removed from its project (Decision 0107, 4 A).
+    repository_removed: bool
     branch: str | None
     base: str
     review: ReviewStatus
@@ -602,6 +604,7 @@ async def list_pull_requests(
                 task_id=row.task_id,
                 task_title=row.title,
                 repository=repository.name,
+                repository_removed=repository.removed,
                 branch=row.branch,
                 base=repository.default_branch,
                 review=row.review_status,

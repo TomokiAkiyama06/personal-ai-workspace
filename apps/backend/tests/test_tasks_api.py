@@ -345,6 +345,7 @@ class TasksApiTest(PostgresRepositoryTestCase):
                     "review": "not_started",
                     "evaluation": "not_run",
                     "pull_request": None,
+                    "removed": False,
                 }
             ],
         )
@@ -651,6 +652,67 @@ class TasksApiTest(PostgresRepositoryTestCase):
         self.assertEqual(response.status_code, 409)
         self.assertEqual(self.queue_rows(task_id), [])
 
+    # -- a repository removed from its project (issue #364, Decision 0107) -------
+
+    def mark_removed(self, repository: uuid.UUID) -> None:
+        """What ``RepositoryService.remove_repository`` leaves on the row."""
+        with self.engine.begin() as connection:
+            connection.execute(
+                text("UPDATE repositories SET removed_at = now() WHERE id = :r"),
+                {"r": repository},
+            )
+
+    async def test_a_removed_repository_is_shown_marked_and_starts_nothing(self):
+        task_id = await self.completed_task_with_pull_request()
+        failed = await self.running_task(title="Broken")
+        await self.apply(failed, TaskCommand.FAIL)
+        self.mark_removed(self.repo)
+        self.as_creator()
+
+        detail = (await self.client.get(f"/api/v1/tasks/{task_id}")).json()
+        self.assertEqual(
+            [(r["name"], r["removed"]) for r in detail["repositories"]],
+            [("web-app", True)],
+        )
+        self.assertIsNotNone(detail["repositories"][0]["pull_request"])
+        listed = (await self.client.get("/api/v1/pull-requests")).json()
+        self.assertEqual(
+            [
+                (i["repository"], i["repository_removed"])
+                for i in listed["pull_requests"]
+            ],
+            [("web-app", True)],
+        )
+
+        for command in ("retry", "restart"):
+            version = await self.version(failed)
+            response = await self.control(
+                failed, command=command, expected_version=version
+            )
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertEqual(
+                response.json()["error"],
+                {
+                    "code": "repository_removed",
+                    "message": "The task does not allow this now",
+                    "request_id": response.json()["error"]["request_id"],
+                },
+            )
+            self.assertNotIn("web-app", response.text)
+            self.assertEqual(await self.version(failed), version)
+        self.assertEqual(self.queue_rows(failed), [])
+
+    async def test_a_repository_that_is_not_removed_is_not_marked(self):
+        other = self.seed_repository(self.project, name="other")
+        task_id = await self.new_task(repository=other)
+        self.mark_removed(self.repo)
+        self.as_creator()
+        detail = (await self.client.get(f"/api/v1/tasks/{task_id}")).json()
+        self.assertEqual(
+            [(r["name"], r["removed"]) for r in detail["repositories"]],
+            [("other", False)],
+        )
+
     # -- pull requests ------------------------------------------------------------
 
     async def completed_task_with_pull_request(self, **options) -> uuid.UUID:
@@ -704,6 +766,7 @@ class TasksApiTest(PostgresRepositoryTestCase):
                     "state",
                     "title",
                     "repository",
+                    "repository_removed",
                     "branch",
                     "base",
                     "review",
@@ -716,6 +779,7 @@ class TasksApiTest(PostgresRepositoryTestCase):
                 "state": "open",
                 "title": "Fix login",
                 "repository": "web-app",
+                "repository_removed": False,
                 "branch": "paw/x/1/_integration",
                 "base": "main",
                 "review": "approved",

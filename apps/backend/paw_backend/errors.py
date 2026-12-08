@@ -6,7 +6,9 @@ Every non-2xx response produced by the application has the shape::
 
 ``code`` is a stable machine-readable identifier; ``message`` is for humans.
 Validation failures add ``details`` (location, message, error type) without
-echoing the submitted values.
+echoing the submitted values. A few codes add ``data``: values the route defines
+for that code alone (``repository_in_use``: the tasks that use the repository),
+read from storage for a caller authorized to see them, never the request's input.
 """
 
 import logging
@@ -49,6 +51,7 @@ class ErrorBody(BaseModel):
     message: str
     request_id: str | None = None
     details: list[ErrorDetail] | None = None
+    data: dict[str, Any] | None = None
 
 
 class ErrorResponse(BaseModel):
@@ -72,12 +75,15 @@ class ApiError(Exception):
         message: str,
         *,
         headers: dict[str, str] | None = None,
+        data: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.headers = headers
+        # JSON-ready values of this code's own shape (see the module docstring).
+        self.data = data
 
 
 def error_response(
@@ -88,10 +94,15 @@ def error_response(
     request_id: str | None,
     details: list[ErrorDetail] | None = None,
     headers: dict[str, str] | None = None,
+    data: dict[str, Any] | None = None,
 ) -> JSONResponse:
     body = ErrorResponse(
         error=ErrorBody(
-            code=code, message=message, request_id=request_id, details=details
+            code=code,
+            message=message,
+            request_id=request_id,
+            details=details,
+            data=data,
         )
     )
     return JSONResponse(
@@ -119,6 +130,7 @@ async def _handle_api_error(request: Request, error: ApiError) -> JSONResponse:
         error.message,
         request_id=_request_id(request),
         headers=error.headers,
+        data=error.data,
     )
 
 
