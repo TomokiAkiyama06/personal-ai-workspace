@@ -35,6 +35,11 @@ which every human role holds, and an Agent never.
 * ``POST /projects/{id}/repositories``: register a repository in one of the four
   ways (``project.repo.add``). It runs in the request: a clone takes as long as
   git does (bounded by the repository policy's clone timeout);
+* ``GET /projects/{id}/repositories/{repo_id}/removal`` /
+  ``POST .../remove``: what removing the repository would do, and removing it
+  (``project.repo.remove``; issue #364, Decision 0107, 8 A). Deleting a working
+  copy needs the repository's exact name in ``confirm_name`` and the session's
+  Passkey Step-up;
 * ``GET /admin/projects``: every project that is not Deleted, for an Owner / Admin
   (``admin.projects.manage``, keyset pages; issue #84).
 
@@ -42,10 +47,12 @@ which every human role holds, and an Agent never.
 is fixed (the services' messages are built from closed vocabularies only).
 """
 
+import asyncio
+import logging
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -53,7 +60,15 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 from starlette import status
 from starlette.requests import HTTPConnection
 
+from paw_backend.api.v1.auth import _session_of, get_auth
+from paw_backend.auth.errors import (
+    AuthUnavailableError,
+    InvalidAuthInputError,
+    StepUpMethodInsufficientError,
+    StepUpRequiredError,
+)
 from paw_backend.authz import (
+    AuditEvent,
     Capability,
     Principal,
     ProjectState,
@@ -107,8 +122,11 @@ from paw_backend.repositories.errors import (
     ProjectUnavailableError,
     RemoteAlreadyRegisteredError,
     RemoteError,
+    RemovalConfirmationError,
+    RemovalStepUpRequiredError,
     RepositoryBusyError,
     RepositoryError,
+    RepositoryInUseError,
     RepositoryLimitError,
     RepositoryNameTakenError,
     RepositoryNotFoundError,
@@ -121,7 +139,18 @@ from paw_backend.repositories.limits import (
     MAX_REPOSITORIES_PER_PROJECT,
 )
 from paw_backend.repositories.limits import MAX_NAME_CHARS as MAX_REPOSITORY_NAME
-from paw_backend.repositories.records import Repository
+from paw_backend.repositories.records import (
+    BlockingTask,
+    CheckoutState,
+    RemovalPreview,
+    Repository,
+    RepositoryRemoval,
+    WorkingCopy,
+    WorkingCopyFailure,
+    WorkingCopyOutcome,
+)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["projects"])
 
@@ -147,6 +176,8 @@ _GUARD_LOCK_TIMEOUT_MS = 3000
 # characters after normalising, and refuses longer raw input itself).
 _NAME_INPUT_MAX = MAX_NAME_CHARS * RAW_TEXT_FACTOR
 _DESCRIPTION_INPUT_MAX = MAX_DESCRIPTION_CHARS * RAW_TEXT_FACTOR
+# A refused Step-up of a removal is audited best effort within this bound.
+_AUDIT_TIMEOUT_SECONDS = 3.0
 
 
 # -- the services and the guard --------------------------------------------------------
@@ -195,6 +226,7 @@ _READER = Annotated[Principal, _on_project(Capability.PROJECT_READ)]
 _LIFECYCLE = Annotated[Principal, _on_project(Capability.PROJECT_LIFECYCLE_MANAGE)]
 _MEMBERS = Annotated[Principal, _on_project(Capability.PROJECT_MEMBERS_MANAGE)]
 _REPO_ADD = Annotated[Principal, _on_project(Capability.PROJECT_REPO_ADD)]
+_REPO_REMOVE = Annotated[Principal, _on_project(Capability.PROJECT_REPO_REMOVE)]
 _SELF = Annotated[Principal, Depends(require_capability(Capability.ACCOUNT_READ))]
 _CREATOR = Annotated[Principal, Depends(require_capability(Capability.PROJECT_CREATE))]
 _ADMIN = Annotated[
@@ -243,12 +275,19 @@ _REPOSITORY_ERRORS: tuple[tuple[type[RepositoryError], int, str], ...] = (
     (GhCommandError, 502, "gh_command_failed"),
     (GitHubUnavailableError, 503, "github_unavailable"),
     (RepositoryBusyError, 503, "repository_busy"),
+    (RemovalConfirmationError, 422, "confirmation_mismatch"),
+    # The route always passes a Step-up check; kept for a change of that.
+    (RemovalStepUpRequiredError, 403, "step_up_required"),
 )
 
 
 @contextmanager
-def _errors() -> Iterator[None]:
-    """The services' typed errors as the API's fixed error responses."""
+def _errors(*, redacted: bool = False) -> Iterator[None]:
+    """The services' typed errors as the API's fixed error responses.
+
+    ``redacted``: the caller sees a repository removal's names only as a member
+    does (``_redacted``); a ``repository_in_use`` refusal then lists each task
+    by its id and state alone."""
     try:
         yield
     except (ProjectPermissionDeniedError, RepositoryPermissionDeniedError) as error:
@@ -258,6 +297,22 @@ def _errors() -> Iterator[None]:
             if isinstance(error, kind):
                 raise ApiError(http_status, code, str(error)) from None
         raise ApiError(409, "conflict", "The request conflicts") from None
+    except RepositoryInUseError as error:
+        # The tasks (at most ``MAX_BLOCKING_TASKS``) as the service read them
+        # for a caller it authorized; the message names none of them.
+        raise ApiError(
+            409,
+            "repository_in_use",
+            str(error),
+            data={
+                "blocking_tasks": [
+                    _blocking_task_out(task, redacted).model_dump(mode="json")
+                    for task in error.tasks
+                ],
+                "blocking_total": error.total,
+                "redacted": redacted,
+            },
+        ) from None
     except RepositoryError as error:
         for kind, http_status, code in _REPOSITORY_ERRORS:
             if isinstance(error, kind):
@@ -339,6 +394,69 @@ class RepositoryListResponse(BaseModel):
     repositories: list[RepositoryOut]
 
 
+class RemovedRepositoryOut(RepositoryOut):
+    # When it was removed from the project (``null``: not removed yet).
+    removed_at: datetime | None
+
+
+class BlockingTaskOut(BaseModel):
+    """A task that is not over and has the repository in its Working Set now."""
+
+    id: uuid.UUID
+    # ``null`` when the answer is ``redacted``.
+    title: str | None
+    state: str
+
+
+class WorkingCopyOut(BaseModel):
+    """One user's checkout of the repository (Decision 0107, 8 A)."""
+
+    checkout_id: uuid.UUID
+    # The owner (``null`` when the answer is ``redacted``).
+    user_id: uuid.UUID | None
+    # The owner's login name (``null`` when the answer is ``redacted``, or once
+    # that user is gone).
+    login_name: str | None
+    # PAW made the directory (else: an existing directory a user registered).
+    managed: bool
+    state: CheckoutState
+    # Removing the repository deletes the directory (``managed`` and ``ready``).
+    to_delete: bool
+
+
+class RemovedWorkingCopyOut(WorkingCopyOut):
+    # ``removed`` / ``absent``: the directory is gone, the checkout with it;
+    # ``kept``: the directory stays (not PAW's, or a clone that had not ended),
+    # the checkout is gone; ``failed`` (``failure`` says why): nothing was
+    # deleted or only part, the checkout stays, and the same removal retries it.
+    outcome: WorkingCopyOutcome
+    failure: WorkingCopyFailure | None
+
+
+class RemovalPreviewResponse(BaseModel):
+    repository: RemovedRepositoryOut
+    # At most ``MAX_BLOCKING_TASKS`` of them; ``blocking_total`` counts all.
+    # While there is one, the removal is refused (409 ``repository_in_use``).
+    blocking_tasks: list[BlockingTaskOut]
+    blocking_total: int
+    working_copies: list[WorkingCopyOut]
+    # A working copy will be deleted: ``confirm_name`` must be the repository's
+    # exact name, and the session needs a Passkey Step-up.
+    requires_confirm_name: bool
+    requires_step_up: bool
+    # The caller is not an accepted member of the project (an Owner / Admin
+    # acting by the system role): task titles and the working copies' owners
+    # are left out (``null``), the counts and states stay (Human, 2026-12-08).
+    redacted: bool
+
+
+class RemovalResponse(BaseModel):
+    repository: RemovedRepositoryOut
+    working_copies: list[RemovedWorkingCopyOut]
+    # As in the preview.
+    redacted: bool
+
+
 class MemberListResponse(BaseModel):
     members: list[MemberOut]
 
@@ -353,6 +471,14 @@ class CreateProjectRequest(_Body):
 class BeginDeletionRequest(_Body):
     # The project's exact name, typed by the person (Decision 0008).
     confirm_name: StrictStr = Field(min_length=1, max_length=_NAME_INPUT_MAX)
+
+
+class RemoveRepositoryRequest(_Body):
+    # The repository's exact name, typed by the person; needed when a working
+    # copy will be deleted (Decision 0107, 6 A).
+    confirm_name: StrictStr | None = Field(
+        default=None, max_length=MAX_REPOSITORY_NAME * 10
+    )
 
 
 class ChangeRoleRequest(_Body):
@@ -452,6 +578,70 @@ def _repository_out(repository: Repository) -> RepositoryOut:
         if allowed is None
         else [p.value for p in _PERMISSION_ORDER if p in allowed],
         updated_at=repository.updated_at,
+    )
+
+
+def _removed_repository_out(repository: Repository) -> RemovedRepositoryOut:
+    return RemovedRepositoryOut(
+        **_repository_out(repository).model_dump(), removed_at=repository.removed_at
+    )
+
+
+def _redacted(principal: Principal, project_id: uuid.UUID) -> bool:
+    """Whether a repository removal's answer leaves out the project's content
+    (Human, 2026-12-08): the caller is not an accepted member of the project
+    and may remove only by the system role's rule (an Owner / Admin; Decision
+    0004: managing is not reading). The memberships are the ones the session
+    read from storage for this request, as the policy decides with."""
+    return project_id not in principal.project_roles
+
+
+def _blocking_task_out(task: BlockingTask, redacted: bool) -> BlockingTaskOut:
+    return BlockingTaskOut(
+        id=task.id, title=None if redacted else task.title, state=task.state
+    )
+
+
+def _working_copy_fields(copy: WorkingCopy, redacted: bool) -> dict:
+    return {
+        "checkout_id": copy.checkout_id,
+        "user_id": None if redacted else copy.user_id,
+        "login_name": None if redacted else copy.login_name,
+        "managed": copy.managed,
+        "state": copy.state,
+        "to_delete": copy.to_delete,
+    }
+
+
+def _preview_out(preview: RemovalPreview, redacted: bool) -> RemovalPreviewResponse:
+    return RemovalPreviewResponse(
+        repository=_removed_repository_out(preview.repository),
+        blocking_tasks=[
+            _blocking_task_out(t, redacted) for t in preview.blocking_tasks
+        ],
+        blocking_total=preview.blocking_total,
+        working_copies=[
+            WorkingCopyOut(**_working_copy_fields(c, redacted))
+            for c in preview.working_copies
+        ],
+        requires_confirm_name=preview.requires_confirm_name,
+        requires_step_up=preview.requires_step_up,
+        redacted=redacted,
+    )
+
+
+def _removal_out(removal: RepositoryRemoval, redacted: bool) -> RemovalResponse:
+    return RemovalResponse(
+        repository=_removed_repository_out(removal.repository),
+        working_copies=[
+            RemovedWorkingCopyOut(
+                **_working_copy_fields(c, redacted),
+                outcome=c.outcome,
+                failure=c.failure,
+            )
+            for c in removal.working_copies
+        ],
+        redacted=redacted,
     )
 
 
@@ -761,6 +951,133 @@ async def register_repository(
                     principal, project_id, body.name, private=body.private, **options
                 )
     return _repository_out(registered.repository)
+
+
+def _removal_step_up(
+    request: Request,
+    principal: Principal,
+    project_id: uuid.UUID,
+    repository_id: uuid.UUID,
+):
+    """The Passkey Step-up check the service awaits in its transaction when a
+    working copy will be deleted (Decision 0107, 5 A; the check of the quota
+    and connection routes). A refusal is audited as a denial of
+    ``project.repo.remove`` with the step-up reason, then answered 403."""
+
+    async def step_up() -> None:
+        auth = get_auth(request)
+        session_id = _session_of(request).session.record.id
+        try:
+            await auth.service.require_passkey_step_up(principal, session_id)
+        except StepUpMethodInsufficientError:
+            await _audit_refusal(
+                request,
+                principal,
+                project_id,
+                repository_id,
+                "step_up_method_insufficient",
+            )
+            raise ApiError(
+                403,
+                "step_up_method_insufficient",
+                "This operation needs a Passkey step-up",
+            ) from None
+        except StepUpRequiredError:
+            await _audit_refusal(
+                request, principal, project_id, repository_id, "step_up_required"
+            )
+            raise ApiError(
+                403, "step_up_required", "A recent step-up authentication is required"
+            ) from None
+        except InvalidAuthInputError:
+            raise ApiError(422, "validation_error", "Invalid request") from None
+        except AuthUnavailableError:
+            raise ApiError(
+                503, "service_unavailable", "Service temporarily unavailable"
+            ) from None
+
+    return step_up
+
+
+async def _audit_refusal(
+    request: Request,
+    principal: Principal,
+    project_id: uuid.UUID,
+    repository_id: uuid.UUID,
+    reason: str,
+) -> None:
+    """Best effort (the removal is refused anyway): a failure is logged by type."""
+    try:
+        event = AuditEvent(
+            event_id=uuid.uuid4(),
+            correlation_id=uuid.uuid4(),
+            occurred_at=datetime.now(UTC),
+            actor_id=principal.user_id,
+            actor_role=principal.system_role.value,
+            action=Capability.PROJECT_REPO_REMOVE.value,
+            resource_kind="repository",
+            resource_id=repository_id,
+            project_id=project_id,
+            decision="deny",
+            reason=reason,
+        )
+        async with asyncio.timeout(_AUDIT_TIMEOUT_SECONDS):
+            await get_auth(request).audit_sink.record(event)
+    except Exception as error:
+        logger.error(
+            "repository removal step-up audit write failed (%s)", type(error).__name__
+        )
+
+
+@router.get(
+    "/projects/{project_id}/repositories/{repository_id}/removal",
+    response_model=RemovalPreviewResponse,
+    summary=(
+        "What removing the repository would do now: the tasks that keep it, the "
+        "working copies (changes nothing)"
+    ),
+)
+async def removal_preview(
+    project_id: uuid.UUID,
+    repository_id: uuid.UUID,
+    request: Request,
+    principal: _REPO_REMOVE,
+) -> RemovalPreviewResponse:
+    redacted = _redacted(principal, project_id)
+    with _errors(redacted=redacted):
+        preview = await _repositories(request).removal_preview(
+            principal, project_id, repository_id
+        )
+    return _preview_out(preview, redacted)
+
+
+@router.post(
+    "/projects/{project_id}/repositories/{repository_id}/remove",
+    response_model=RemovalResponse,
+    summary=(
+        "Remove the repository from the project and delete the working copies PAW "
+        "made (the exact name and a Passkey Step-up when one is deleted); nothing "
+        "on GitHub is touched. Repeating it retries the working copies left"
+    ),
+)
+async def remove_repository(
+    project_id: uuid.UUID,
+    repository_id: uuid.UUID,
+    request: Request,
+    principal: _REPO_REMOVE,
+    body: RemoveRepositoryRequest | None = None,
+) -> RemovalResponse:
+    confirm_name = None if body is None else body.confirm_name
+    redacted = _redacted(principal, project_id)
+    with _errors(redacted=redacted):
+        removal = await _repositories(request).remove_repository(
+            principal,
+            project_id,
+            repository_id,
+            confirm_name=confirm_name,
+            step_up=_removal_step_up(request, principal, project_id, repository_id),
+        )
+    return _removal_out(removal, redacted)
 
 
 # -- the administrator's list ----------------------------------------------------------

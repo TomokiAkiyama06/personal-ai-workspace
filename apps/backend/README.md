@@ -3545,14 +3545,18 @@ Method の全ての引数を、DB にも Authorizer にも触れる前に検証�
 | `POST /projects/{id}/archive`・`unarchive`・`begin-deletion`（`{confirm_name}`）・`restore` | `project.lifecycle.manage` | 同名の Method |
 | `PUT /projects/{id}/members/{user_id}/role`（`{role}`） | `project.members.manage` | `change_role` |
 | `POST /projects/{id}/repositories`（`source` で 4 通り） | `project.repo.add` | `register_existing` / `clone_from_github` / `create_local` / `create_github` |
+| `GET /projects/{id}/repositories/{repo_id}/removal` | `project.repo.remove` | `removal_preview`（何も変えない） |
+| `POST /projects/{id}/repositories/{repo_id}/remove`（`{confirm_name?}`、Body は省略可） | `project.repo.remove` | `remove_repository`（`step_up` は Session の Passkey の Step-up） |
 | `GET /admin/projects` | `admin.projects.manage` | `list_all_projects` |
 
 - **Guard**: Project の Route の Resource は、URL の ID と保存済みの Project の行の状態から作ります（`_project_of`）。Member でない User・存在しない Project・Deleted・形の正しくない ID は、どれも同じ 403 `forbidden` です（存在を教えません）。Service も自分の Transaction で同じ Capability を判定するので、`REQUIRED` の操作は Audit が 2 行になります（Decision 0058 の 3 と同じ形）。
 - **表示名**: `list_members_named` / `list_invites_named` は `list_members` / `list_invites` と同じ認可・並びで、その Project に Membership の行がある User の `login_name` だけを同じ Transaction で読みます（`store.login_names_of_members`）。招待は Session の Role が Manager のときだけ読みます（`project.members.manage` は `REQUIRED` なので、開くたびに Audit が 1 行残ります）。
 - **Repository の登録**は Request の中で git を動かします（Clone は Policy の Timeout、既定 900 秒まで）。git は `create_app(git_runner=...)`、GitHub に作る経路と Private の Clone は `create_app(gh_runner=...)` を渡したときだけ使えます（ないと 503 `github_unavailable`）。
 - **Error** は Service の型から固定の `code` と Message に変えます（Decision 0066 の 6 の表。Message に入力・Path・git の出力は入りません）。
+- **Repository を外す**（Issue #364、[Decision 0107](../../docs/decisions/0107-remove-repository-from-project.md) の 8）: 下見は `repository`（`removed_at` つき。外した後も読める）、`blocking_tasks`（最大 20 件の `{id, title, state}`）と `blocking_total`、`working_copies`（Checkout ごとの `checkout_id`・`user_id`・持ち主の `login_name`・`managed`・`state`・消す予定か `to_delete`。Path は出さない）、`requires_confirm_name`・`requires_step_up` を返します。実行は `repository` と、`working_copies` に Checkout ごとの `outcome`（`removed`・`absent`・`kept`・`failed`）と `failure`（`changed`・`partial`・`mount_point`・`rejected`・`ssh_unavailable`・`account_unavailable`・`unsupported`・`error`）を足して返します。`failed` の Checkout は行が残り、同じ `POST` の繰り返しがやり直します。作業コピーを消すときは `confirm_name` が名前と完全に一致しなければ 422 `confirmation_mismatch`、Session に Passkey の Step-up がなければ 403 `step_up_required`（Password の Step-up は 403 `step_up_method_insufficient`）で、どちらも何も変えません。Step-up の拒否は `project.repo.remove` の `deny`（`resource_kind` は `repository`、理由は Error の `code`）として Audit に残します。Step-up は Service の 1 つ目の Transaction の中で確かめます。使っている Task があれば 409 `repository_in_use` で、`error.data` に `blocking_tasks` と `blocking_total` を載せます（Message は固定で、Task の題名は `data` の中だけ）。Archived の Project は Guard の 403 `forbidden`、Project にない Repository は 404 `not_found` です。
+- **Member でない Owner / Admin には件数と状態だけ**（人間の判断、2026-12-08。Decision 0004「管理は閲覧ではない」）: 呼び出した人がその Project の承認済みの Member でない（System Role の規則で外している）とき、下見・実行・409 の `data` は `redacted: true` で、Task の `title` と作業コピーの持ち主（`user_id`・`login_name`）を `null` にします。Task の `id`・`state`・`blocking_total` と、作業コピーの `checkout_id`・`managed`・`state`・`to_delete`・`outcome`・`failure` は残します。Member（Owner / Admin で Member でもある人を含む）は `redacted: false` で全部を見ます。Member かどうかは、その Request で Session が保存から読んだ Membership（Policy の判定と同じ）です。
 - 入れていない操作（招待と User の検索、招待への応答、退出、Member の削除、名前・説明の変更、ACL の変更、作業コピー）は Decision 0066 の 8 です。
-- Test: `tests/test_projects_http.py`（実 PostgreSQL。一覧・詳細・ACL Override・招待の見え方、Member でない User と存在しない Project の 403 と何も漏れないこと、Viewer / Contributor の拒否、Lifecycle、Admin の復元と一覧の Paging、役割の変更と最後の Manager、登録の 4 通りの変換と Error）。
+- Test: `tests/test_projects_http.py`（実 PostgreSQL。一覧・詳細・ACL Override・招待の見え方、Member でない User と存在しない Project の 403 と何も漏れないこと、Viewer / Contributor の拒否、Lifecycle、Admin の復元と一覧の Paging、役割の変更と最後の Manager、登録の 4 通りの変換と Error）、`tests/test_repositories_remove_http.py`（実 PostgreSQL と実 Session。下見が何も変えないこと、外す・繰り返し・作業コピーごとの結果、使っている Task の 409 と一覧、名前の不一致、Passkey の Step-up と Password の Step-up の拒否と Audit、Contributor・Viewer・Member でない人・ない Project・Archived の 403、Member でない Admin（下見・409・実行で `redacted` と題名・持ち主が出ないこと）と Member の Admin（全部が出ること）、他の Project の Repository の 404、Body の検証、Error に名前・入力・Path が出ないこと）。
 
 ### 同時実行
 
@@ -4871,7 +4875,7 @@ Backend が作る Checkout は、`workspaces` と Project の Directory（0700�
 
 ### Repository を外す（Issue #364、Decision 0107）
 
-`remove_repository(actor, project_id, repository_id, confirm_name=..., step_up=...)` は、Repository を 1 つ Project から外します。HTTP の Route（下見の `GET .../removal` と実行の `POST .../remove`）と Web は後の PR です。
+`remove_repository(actor, project_id, repository_id, confirm_name=..., step_up=...)` は、Repository を 1 つ Project から外します。HTTP の Route（下見の `GET .../removal` と実行の `POST .../remove`）は下の「HTTP の API」、Web は後の PR です。
 
 1. 1 つ目の Transaction（Project の行、Repository の行の順に `FOR UPDATE`）。終わっていない Task（`queued`・`running`・`waiting`・`paused`・`evaluating`）の**今の** Working Set にある、または書き込みの予約が生きていれば `RepositoryInUseError`（Task 最大 20 件と全体の件数。何も変えない）。作業コピーを消すとき（`managed` で `ready` の Checkout があるとき）は、`confirm_name` が名前と完全に一致すること（`RemovalConfirmationError`）と、`step_up`（Session の Passkey の Step-up を確かめる関数。なければ `RemovalStepUpRequiredError`）。そのうえで行に `removed_at` / `removed_by` を付け、Remote の行を消し（同じ URL をまた登録できる）、消さない Checkout（既存のディレクトリの登録と、Clone 中の予約）の行を消す。予約の Clone は `CheckoutGoneError` で終わり、Directory を残す。
 2. Transaction の外で、`managed` の `ready` の Checkout ごとに、その持ち主として `CheckoutDirectories.remove_tree` で消す（記録した `(st_dev, st_ino)` と一致するときだけ）。`remove_tree` は Wrapper の `paw-dir/v1 rmtree` と一緒に次の PR で入る。今の 2 つの実装は持たないため、結果は `failed`（`unsupported`）で、何も消さず行を残す。
@@ -4953,10 +4957,10 @@ PAW-062 の画面（`/agents`、`/pulls`、Web の `src/tasks/apiSource.ts`）�
 | Endpoint | Capability | 内容 |
 | --- | --- | --- |
 | `GET /api/v1/tasks` | `tasks.list`（User・Admin・Owner。委任不可、読み取り専用） | 読める Project の Task（更新の新しい順、`limit` 1〜200、既定 100）。状態・待機理由・Priority（最後の Queue Entry）・Card の Repository・最後の Start の時刻 |
-| `GET /api/v1/tasks/{task_id}` | Task の Project の `project.read` | `restore` の Task、Working Set と今の Attempt での Branch / Worktree / Review / Evaluation / PR、今の Attempt の DAG と Node の試行（Placement・Agent・Model・Error の種類）、今の Step とそのツール呼び出し、予算（Preset と 6 項目）、結果があるか（`result`: `none` / `available` / `hidden`。結果そのものは載せない） |
+| `GET /api/v1/tasks/{task_id}` | Task の Project の `project.read` | `restore` の Task、Working Set と今の Attempt での Branch / Worktree / Review / Evaluation / PR（Project から外した Repository は `removed: true`。Decision 0107 の 4）、今の Attempt の DAG と Node の試行（Placement・Agent・Model・Error の種類）、今の Step とそのツール呼び出し、予算（Preset と 6 項目）、結果があるか（`result`: `none` / `available` / `hidden`。結果そのものは載せない） |
 | `GET /api/v1/tasks/{task_id}/result` | Task の Project の `project.read` と、Working Set に一度でも入ったすべての Repository の `project.read` | 読み取りだけの `completed` の Task の結果（`{"nodes": [{"key", "role", "title", "summary"}], "completed_at"}`、Plan の順）。下の「読み取りだけの Task の結果」 |
-| `POST /api/v1/tasks/{task_id}/controls` | Task の Project の `project.task.run`（Audit 必須） | `{"command", "expected_version", "reason"?, "agent"?, "model"?}`。遷移表が判定（409 `illegal_transition`）、Version が違えば 409 `task_conflict`、Stop Now の理由なしは 422。Resume / Retry / Restart は作成者だけ（403 `task_creator_only`）で、同じ Transaction で Queue へ戻す。応答は操作後の Task |
-| `GET /api/v1/pull-requests` | `tasks.list` | 読める Project の Task が記録した PR と、Backend の判定の `merge_ready`。Merge の経路はない |
+| `POST /api/v1/tasks/{task_id}/controls` | Task の Project の `project.task.run`（Audit 必須） | `{"command", "expected_version", "reason"?, "agent"?, "model"?}`。遷移表が判定（409 `illegal_transition`）、Version が違えば 409 `task_conflict`、今の Working Set に Project から外した Repository があれば Resume / Retry / Restart は 409 `repository_removed`、Stop Now の理由なしは 422。Resume / Retry / Restart は作成者だけ（403 `task_creator_only`）で、同じ Transaction で Queue へ戻す。応答は操作後の Task |
+| `GET /api/v1/pull-requests` | `tasks.list` | 読める Project の Task が記録した PR と、Backend の判定の `merge_ready`（Project から外した Repository の PR は `repository_removed: true`）。Merge の経路はない |
 | `GET /api/v1/pull-requests/{record_id}` | `tasks.list` | PR の記録 1 件（一覧の上限の外の記録を PR 画面で開く）。他 Project・読めない Repository・ない記録は同じ `404 pull_request_not_found` |
 
 - 一覧の Project は Session の Membership から、Project ごとに Policy で `project.read` を判定します。Repository は、その ACL で `project.read` があるものだけを出し、ない Repository は名前も PR も出しません。
